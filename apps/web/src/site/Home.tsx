@@ -2,16 +2,7 @@
 // what Polyph is, a room you can set up, how work flows, the parts, every
 // surface, the plans, questions.
 import { Mark } from "@polyph/ui/mark";
-import {
-  Approval,
-  Board,
-  Claim,
-  HostTerminal,
-  Knock,
-  Merge,
-  Pill,
-  Transcript,
-} from "./fragments";
+import { Approval, Board, Claim, HostTerminal, Knock, Merge, Pill, Transcript } from "./fragments";
 import {
   FREE_RETENTION_DAYS,
   FREE_SPECTATOR_LINKS,

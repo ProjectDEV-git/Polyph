@@ -242,13 +242,16 @@ What the relay does see, and why:
 
 From this, the relay can tell who talks to whom, when and how much. The
 beta relay runs on Fly.io, which also sees connection metadata. The website
-and the phone app are served by GitHub Pages, which sees page visits.
-Polyph sends no telemetry.
+and the phone app are served by GitHub Pages, which sees page visits. The
+website's marketing pages also send page visits, clicks and uncaught errors
+to PostHog (EU cloud). The phone app, the browser client and the account
+page do not, and Polyph itself sends no telemetry.
 
 The phone app keeps its keys in your browser, sealed with a key the browser
 will not export. That stops a copy of the stored data from being read on
 another device, but not script running on the same website, which is why
-the site loads no third-party script. The full threat model is in
+the site runs only script it ships: PostHog's code is bundled into the site
+and never loaded from PostHog's servers. The full threat model is in
 `docs/security.md`.
 
 If you do not want to use our relay, run your own (`docs/self-hosting.md`)
