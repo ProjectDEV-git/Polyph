@@ -2,6 +2,7 @@
 // and the footer of tiles. Rendered at build time in one language.
 import type { ReactNode } from "react";
 import { Mark } from "@polyph/ui/mark";
+import { Analytics } from "./Analytics";
 import { Arrow } from "./icons";
 import { LANG_NAMES, SITE_LANGS, SOURCE_URL, href, strings, type Lang } from "./i18n";
 import { Motion } from "./Motion";
@@ -73,6 +74,7 @@ export function Shell({
       <main id="content">{children}</main>
       <Footer lang={lang} page={page} />
       <Motion />
+      {page === "account" ? null : <Analytics />}
     </div>
   );
 }

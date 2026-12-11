@@ -35,6 +35,11 @@ jobs:
         run: pnpm --filter @polyph/web build
         env:
           POLYPH_BASE_PATH: /${{ github.event.repository.name }}
+          # PostHog's public project token and its EU host. Only this build
+          # sets them, so only the published site sends page visits and
+          # errors (apps/web/src/site/Analytics.tsx).
+          NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN: phc_pX9W5iyR5SHEgwHJDU8SoyWy7KEdFDdL6GKRUCUrHmcW
+          NEXT_PUBLIC_POSTHOG_HOST: https://eu.i.posthog.com
       # Pages must serve _next/ as is.
       - run: touch apps/web/out/.nojekyll
       - uses: actions/upload-pages-artifact@v3

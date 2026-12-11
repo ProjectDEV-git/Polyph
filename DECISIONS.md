@@ -455,6 +455,15 @@ could not be followed exactly. Newest at the bottom of each section.
   telemetry". Feedback goes through `polyph feedback`, which opens a GitHub
   issue in the browser with version, OS, surface and relay kind (default
   or custom), and nothing from rooms.
+- **PostHog on the website's marketing pages** (2026-12-11, Kao's call,
+  which the entry above left to him). The published site sends page visits,
+  clicks and uncaught errors to PostHog's EU cloud, so a health check has
+  traffic and error data. Only the GitHub Pages build sets the token; the
+  daemon's copy, the browser client, the pill, the phone app and the account
+  page load none of it, so Polyph itself still sends no telemetry. The SDK
+  is bundled from npm in its no-external build with session replay and
+  surveys off, persistence in localStorage (no cookies) and Do Not Track
+  respected, so the site still runs only script it ships.
 - **No waitlist or invite field on the website.** The beta is open to
   anyone. GitHub Pages cannot store an email address without a third-party
   form service, which would load third-party script on a site that must not
