@@ -810,6 +810,8 @@ Summary:
   and ports 80 and 443 unless an entry names another (IP addresses and
   `localhost` keep every port). Exfiltration to an allowed host stays
   possible, as `docs/sandbox.md` says.
+  Also fixed: hidden paths that are links were readable under Seatbelt
+  (`what_a_hidden_link_leads_to_is_hidden_too`).
 
 ## SEC-19: `.polyphignore` does not exist; hosted-mode mirrors are not redacted
 

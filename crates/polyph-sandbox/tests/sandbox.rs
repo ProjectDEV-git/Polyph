@@ -838,3 +838,38 @@ async fn seatbelt_cuts_the_agent_off_from_host_ipc() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(!escaped.exists(), "a script ran outside the sandbox through LaunchServices: {said}");
 }
+
+/// People keep `~/.ssh` or `~/.netrc` as links into a dotfiles folder: what
+/// they lead to is hidden too, under both names.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_hidden_link_leads_to_is_hidden_too() {
+    let helper = vec![env!("CARGO_BIN_EXE_polyph-sandbox-exec").to_string()];
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = t.path().canonicalize().unwrap();
+    let repo = repo(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join("dotfiles/ssh")).unwrap();
+    for f in ["dotfiles/ssh/id", "dotfiles/netrc", "dotfiles/open"] {
+        std::fs::write(home.join(f), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("dotfiles/ssh"), home.join(".ssh")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/netrc", home.join(".netrc")).unwrap();
+    // A history turned off this way must not take /dev/null with it.
+    std::os::unix::fs::symlink("/dev/null", home.join(".bash_history")).unwrap();
+    let script = format!(
+        "cd '{}'; for f in .ssh/id dotfiles/ssh/id .netrc dotfiles/netrc dotfiles/open; do \
+         test -n \"$(cat $f 2>/dev/null)\"; echo \"$f=$?\"; done; \
+         cat /dev/null && echo x >/dev/null && echo null works",
+        home.display()
+    );
+    for a in polyph_sandbox::detect(&helper) {
+        if !a.available || !matches!(a.mechanism, Mechanism::Bubblewrap | Mechanism::Landlock | Mechanism::Seatbelt) {
+            continue;
+        }
+        let hidden = vec![home.join(".ssh"), home.join(".netrc"), home.join(".bash_history")];
+        let said = run_with(a.mechanism, helper.clone(), &base, &repo, None, hidden, &[], &script).await;
+        let want = ".ssh/id=1\ndotfiles/ssh/id=1\n.netrc=1\ndotfiles/netrc=1\ndotfiles/open=0\nnull works";
+        assert!(said.contains(want), "{:?}: {said}", a.mechanism);
+    }
+}

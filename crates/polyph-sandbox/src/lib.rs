@@ -65,6 +65,19 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// The hidden paths that exist, where they really are: `~/.ssh` may be a
+    /// link into a dotfiles folder, and mechanisms work on real paths. A link
+    /// to `/dev/null` (how people turn a shell history off) hides nothing.
+    fn hidden_real(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = vec![];
+        for real in self.hidden.iter().filter_map(|h| h.canonicalize().ok()) {
+            if !real.starts_with("/dev") && !v.contains(&real) {
+                v.push(real);
+            }
+        }
+        v
+    }
+
     /// Default secret locations hidden from agents, plus Polyph's own data.
     pub fn default_hidden(polyph_home: &Path) -> Vec<PathBuf> {
         let mut v = vec![polyph_home.to_path_buf()];
@@ -384,10 +397,16 @@ fn wrap_inner(mech: Mechanism, policy: &Policy, program: &str, args: &[String]) 
                 ]);
             }
             let tmp = std::fs::symlink_metadata("/tmp").is_ok_and(|m| m.is_dir()).then_some(Path::new("/tmp"));
-            let ipc = ipc_to_hide(host_ipc_paths(), &run, tmp).into_iter().filter(|p| !policy.hidden.contains(p));
-            for h in policy.hidden.iter().cloned().chain(ipc).collect::<Vec<_>>().iter() {
+            let ipc = ipc_to_hide(host_ipc_paths(), &run, tmp);
+            let mut hidden = policy.hidden_real();
+            for p in ipc {
+                if !hidden.contains(&p) {
+                    hidden.push(p);
+                }
+            }
+            for h in &hidden {
                 // Never hide something that contains a writable path.
-                if h.exists() && !writable.iter().any(|w| w.starts_with(h)) {
+                if h.exists() && !writable.iter().any(|w| w.starts_with(h) || canon(w).starts_with(h)) {
                     let p = h.to_string_lossy().into_owned();
                     if h.is_dir() {
                         a.extend(["--tmpfs".into(), p]);
@@ -461,7 +480,7 @@ fn wrap_inner(mech: Mechanism, policy: &Policy, program: &str, args: &[String]) 
             for w in policy.writable_all() {
                 a.extend(["--write".into(), w.to_string_lossy().into_owned()]);
             }
-            for h in policy.hidden.iter().filter(|h| h.exists()) {
+            for h in policy.hidden_real() {
                 a.extend(["--hide".into(), h.to_string_lossy().into_owned()]);
             }
             a.push("--".into());
@@ -703,8 +722,12 @@ pub fn seatbelt_profile(policy: &Policy, proxy_port: u16) -> String {
     for r in rules {
         s.push_str(&r);
     }
-    for h in &policy.hidden {
-        s.push_str(&format!("(deny file-read* (subpath \"{}\"))\n", sb_quote(h)));
+    // Under both names, as above: as given, which also covers a path that does
+    // not exist yet, and where it really is.
+    let mut hidden = policy.hidden_real();
+    hidden.extend(policy.hidden.iter().filter(|h| !hidden.contains(h)).cloned().collect::<Vec<_>>());
+    for h in hidden {
+        s.push_str(&format!("(deny file-read* (subpath \"{}\"))\n", sb_quote(&h)));
     }
     // No Unix sockets outside the agent's own temp folder: the session's
     // services, ssh-agent, docker.sock and the like stay out of reach.

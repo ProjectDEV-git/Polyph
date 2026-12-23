@@ -31,6 +31,9 @@ GitHub release page.
 - **More is hidden from agents everywhere** (SEC-18): shell and database
   histories, browser profiles, password stores, package registry and GitHub
   CLI logins, and the login folders of other agents.
+- **Hidden folders that are links stay hidden.** On macOS an agent could
+  read `~/.ssh` when it was a link, for example into a dotfiles folder; with
+  bubblewrap it did not start at all.
 - **Allowed hosts pass on ports 80 and 443 only.** Name another port with
   `host:port` in `allow_hosts` or a plugin's manifest. IP addresses and
   `localhost` still pass on any port, for local model servers.
