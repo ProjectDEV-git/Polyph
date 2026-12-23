@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use polyph_core::redact::StreamRedactor;
+
 use crate::daemon::{ApiError, Daemon, Shared};
 use crate::events::ApiEvent;
 use crate::runtime::{RoomCtx, RoomRuntime};
@@ -96,14 +98,6 @@ fn take_tail(data: &mut Vec<u8>) -> Vec<u8> {
         return vec![];
     }
     data.split_off(start)
-}
-
-/// Output as sent: secrets redacted where the chunk is text.
-fn clean(data: Vec<u8>) -> Vec<u8> {
-    match String::from_utf8(data) {
-        Ok(s) => polyph_core::redact::redact(&s).into_owned().into_bytes(),
-        Err(e) => e.into_bytes(),
-    }
 }
 
 fn emit(shared: &Shared, ctx: &RoomCtx, kind: &str, v: Value) {
@@ -306,6 +300,7 @@ async fn pump(
     mut out: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let mut held: Vec<u8> = vec![];
+    let mut redactor = StreamRedactor::default();
     loop {
         // `None`: the program ended. `Some(None)`: held output waited long
         // enough and goes out as it is.
@@ -336,7 +331,10 @@ async fn pump(
             }
             continue;
         }
-        let data = clean(data);
+        let data = redactor.push(&data);
+        if data.is_empty() {
+            continue;
+        }
         let mut ctx = rt.ctx.lock().await;
         let Some(t) = ctx.terms.all.get_mut(&id) else { return };
         t.seq += 1;
@@ -517,10 +515,11 @@ mod tests {
         let (one, two) = key.split_at(12);
         let mut first = format!("$ echo {one}").into_bytes();
         let held = take_tail(&mut first);
-        let sent_first = String::from_utf8(clean(first)).unwrap();
+        let mut redactor = StreamRedactor::default();
+        let sent_first = String::from_utf8(redactor.push(&first)).unwrap();
         let mut second = held;
         second.extend(format!("{two}\n").into_bytes());
-        let sent_second = String::from_utf8(clean(second)).unwrap();
+        let sent_second = String::from_utf8(redactor.push(&second)).unwrap();
         let all = format!("{sent_first}{sent_second}");
         assert!(!all.contains(one) || !all.contains(two), "{all}");
         assert!(all.contains("[REDACTED:github-token]"), "{all}");

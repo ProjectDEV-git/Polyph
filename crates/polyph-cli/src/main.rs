@@ -979,6 +979,9 @@ async fn with_api(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<()> {
                     dir = s["root"].as_str().unwrap_or_default(),
                     files = s["files"].as_u64().unwrap_or(0)
                 ));
+                for path in s["withheld"].as_object().into_iter().flat_map(|w| w.keys()) {
+                    ctx.out(tr!(l, "file-withheld", path = path.as_str()));
+                }
             }
             if ctx.json {
                 ctx.print_json(&json!({ "room": room, "invite": inv, "hosted": shared }));

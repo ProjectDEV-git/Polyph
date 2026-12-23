@@ -1359,8 +1359,11 @@ impl Repo {
             return Ok(vec![]);
         }
         let input: String = paths.iter().map(|p| format!("{p}\0")).collect();
-        // Exit status 1 means "none ignored", so only stdout matters.
-        let (_, out, _) = self.exec(&["check-ignore", "-z", "--stdin"], &[], Some(input.as_bytes()))?;
+        // Exit status 1 with no message means "none ignored".
+        let (ok, out, err) = self.exec(&["check-ignore", "-z", "--stdin"], &[], Some(input.as_bytes()))?;
+        if !ok && err.contains("fatal:") {
+            return Err(GitError::Failed { cmd: "check-ignore".into(), stderr: err.trim().into() });
+        }
         Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 

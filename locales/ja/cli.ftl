@@ -201,6 +201,7 @@ budget-state-exceeded = 上限到達
 help-mirror = ルームの共有作業コピーをディレクトリにミラーします（ホスト型モード）。そこで起動したエージェントは、クレームに従ってホストのファイルを編集します。
 hosted-sharing = { $dir } をルームの作業コピーとして共有しています（{ $files } ファイル）。メンバーは `polyph mirror <dir>` でミラーできます。
 mirror-opened = ルームの作業コピーを { $dir } にミラーしています。
+file-withheld = { $path } は秘密情報を含む可能性があるため共有していません。共有する場合は .polyphignore に `!{ $path }` を追加して、もう一度ホストしてください。
 host-bad-mode = 不明なモード { $mode } です。distributed か hosted を指定してください。
 web-link = このリンクをブラウザで開いてください（1 回限り、2 分間有効）:
     { $url }

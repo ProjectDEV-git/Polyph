@@ -33,6 +33,7 @@ pub mod phone;
 pub mod pickup;
 pub mod plan;
 pub mod plugins;
+pub mod private;
 pub mod runtime;
 pub mod secrets;
 pub mod setup;

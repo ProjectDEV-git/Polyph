@@ -309,10 +309,15 @@ async fn pump(
     rt: Arc<RoomRuntime>,
     shared: Arc<Shared>,
     agent: AgentRef,
+    worktree: PathBuf,
+    private: crate::private::Private,
 ) {
     while let Some(o) = rx.recv().await {
         match o {
-            Output::Event(kind) => publish(&rt, &shared, &agent, kind).await,
+            Output::Event(mut kind) => {
+                private.redact_event(&worktree, &mut kind);
+                publish(&rt, &shared, &agent, kind).await
+            }
             Output::Barrier(tx) => {
                 let _ = tx.send(());
             }
@@ -674,7 +679,10 @@ pub async fn start(shared: Arc<Shared>, agents: &Agents, rt: Arc<RoomRuntime>, p
         mcp.extend(crate::plugins::mcp_servers(&shared, &tmp.join("tmp")));
     }
     let (tx, rx) = mpsc::channel(1024);
-    let pump_task = tokio::spawn(pump(rx, once.clone(), rt.clone(), shared.clone(), agent.clone()));
+    // Read before the agent runs, which can edit the file.
+    let private = crate::private::Private::load(&worktree);
+    let pump_task =
+        tokio::spawn(pump(rx, once.clone(), rt.clone(), shared.clone(), agent.clone(), worktree.clone(), private));
     let (wake_tx, wake_rx) = mpsc::unbounded_channel();
     let waker_task = tokio::spawn(wake_loop(wake_rx, once.clone(), rt.clone(), shared.clone()));
     let proc = match AgentProcess::start(&wrapped, worktree.clone(), mcp, tx, wrap).await {

@@ -4,8 +4,13 @@
 //! change was made on the current version of the file and nobody else holds
 //! a claim on it. The host's own changes (its people and agents) are sent to
 //! everyone. Nothing here touches git: the host's working copy is the truth.
+//!
+//! What never leaves a device (SEC-19): files git ignores, private files
+//! (see [`crate::private`]), and files that hold a private key or an access
+//! token. They are withheld whole rather than redacted, because a member's
+//! edit of a redacted copy would overwrite the real file.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +27,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::daemon::{ApiError, Daemon, Shared};
+use crate::private::{self, Private};
 use crate::runtime::{RoomCtx, RoomRuntime, apply};
 
 /// Files larger than this are not mirrored (listed as too large).
@@ -46,6 +52,16 @@ pub enum Side {
     Member,
 }
 
+/// Why a file is not shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withheld {
+    /// Its name is on the private list.
+    Private,
+    /// It holds a private key or an access token.
+    Secret,
+}
+
 /// This device's part in a room's mirror.
 #[derive(Debug)]
 pub struct Mirror {
@@ -55,6 +71,9 @@ pub struct Mirror {
     /// The host's version of every file (on the host: the working copy).
     pub files: HashMap<String, Hash>,
     pub too_large: Vec<String>,
+    /// Files kept on this device, with the reason (not those git ignores).
+    pub withheld: BTreeMap<String, Withheld>,
+    private: Private,
     /// Member: proposals waiting for the host, by id: (path, agent).
     pending: HashMap<ObjectId, (String, Option<AgentRef>)>,
     /// Member: hash of the latest proposed content per path, so quick
@@ -88,8 +107,36 @@ pub fn safe_path(p: &str) -> Option<String> {
     crate::watch::relevant(&s).then_some(s)
 }
 
-/// Every mirrored file under `root`: (files with hashes, too large).
-pub fn scan(root: &Path) -> (HashMap<String, Hash>, Vec<String>) {
+/// What is in a working copy.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Files to share, with hashes.
+    pub files: HashMap<String, Hash>,
+    pub too_large: Vec<String>,
+    pub withheld: BTreeMap<String, Withheld>,
+}
+
+/// Which of `paths` git ignores in the working copy at `root` (none when it
+/// is not a repository). When git cannot tell, all of them: a file is not
+/// shared on a guess.
+fn git_ignored(root: &Path, paths: &[String]) -> HashSet<String> {
+    match polyph_git::Repo::open(root) {
+        Ok(r) => r.ignored(paths).unwrap_or_else(|_| paths.to_vec()).into_iter().collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+/// Why `path` with content `data` stays on this device, if it does.
+fn withhold(private: &Private, path: &str, data: &[u8]) -> Option<Withheld> {
+    if private.is_private(path) {
+        return Some(Withheld::Private);
+    }
+    (!private.is_shared(path) && polyph_core::redact::holds_secret(&String::from_utf8_lossy(data)))
+        .then_some(Withheld::Secret)
+}
+
+/// Looks through the working copy at `root`.
+pub fn scan(root: &Path, private: &Private) -> Scan {
     let mut found: Vec<String> = vec![];
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -111,25 +158,30 @@ pub fn scan(root: &Path) -> (HashMap<String, Hash>, Vec<String>) {
             break;
         }
     }
-    if let Ok(r) = polyph_git::Repo::open(root)
-        && let Ok(ign) = r.ignored(&found)
-    {
-        found.retain(|f| !ign.contains(f));
-    }
+    let ignored = git_ignored(root, &found);
+    found.retain(|f| !ignored.contains(f));
     found.truncate(MAX_FILES);
-    let mut files = HashMap::new();
-    let mut big = vec![];
+    let mut out = Scan::default();
     for f in found {
+        if private.is_private(&f) {
+            out.withheld.insert(f, Withheld::Private);
+            continue;
+        }
         match polyph_plugins::read_under(root, Path::new(&f), MAX_FILE as u64) {
-            Ok(d) => {
-                files.insert(f, hash(&d));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => big.push(f),
+            Ok(d) => match withhold(private, &f, &d) {
+                Some(why) => {
+                    out.withheld.insert(f, why);
+                }
+                None => {
+                    out.files.insert(f, hash(&d));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => out.too_large.push(f),
             Err(_) => {}
         }
     }
-    big.sort();
-    (files, big)
+    out.too_large.sort();
+    out
 }
 
 /// Whether the host applies a proposal: the base must be the current
@@ -147,16 +199,40 @@ pub fn judge(current: Option<&Hash>, base: &[u8], holder: Option<&str>) -> Resul
     }
 }
 
-fn write_file(root: &Path, path: &str, data: &[u8], deleted: bool) {
-    let p = root.join(path);
+/// Writes or deletes `path` under `root`, never through a link: a linked
+/// folder in the working copy must not let a member write outside it.
+fn write_file(root: &Path, path: &str, data: &[u8], deleted: bool) -> std::io::Result<()> {
     if deleted {
-        let _ = std::fs::remove_file(&p);
+        return match polyph_plugins::remove_under(root, Path::new(path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        };
+    }
+    polyph_plugins::write_under(root, Path::new(path), data)
+}
+
+/// [`write_file`] for a member's mirror, where the host's index repairs a
+/// file that could not be written.
+fn write_mirror(root: &Path, path: &str, data: &[u8], deleted: bool) {
+    if let Err(e) = write_file(root, path, data, deleted) {
+        tracing::warn!(error = %e, path, "could not update the mirror");
+    }
+}
+
+/// New patterns apply at once when `.polyphignore` changes; lifting one takes
+/// a restart of the mirror by a person.
+fn reload_private(m: &mut Mirror, path: &str, data: &[u8]) {
+    if path != private::FILE {
         return;
     }
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+    m.private.tighten(&String::from_utf8_lossy(data));
+    if m.side == Side::Host {
+        let now: Vec<String> = m.files.keys().filter(|f| m.private.is_private(f)).cloned().collect();
+        for f in now {
+            m.files.remove(&f);
+            m.withheld.insert(f, Withheld::Private);
+        }
     }
-    let _ = std::fs::write(&p, data);
 }
 
 fn index(m: &Mirror) -> MirrorMsg {
@@ -180,6 +256,9 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
                     continue;
                 }
                 let Ok(data) = polyph_plugins::read_under(&m.root, Path::new(&p), MAX_FILE as u64) else { continue };
+                if withhold(&m.private, &p, &data).is_some() {
+                    continue;
+                }
                 if size + data.len() > CHUNK && !batch.is_empty() {
                     out.push(MirrorMsg::Files { files: std::mem::take(&mut batch) });
                     size = 0;
@@ -195,6 +274,14 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             let Some(path) = safe_path(&path).filter(|_| data.len() <= MAX_FILE) else {
                 return vec![MirrorMsg::Rejected { id, path, reason: "that path or size cannot be mirrored".into() }];
             };
+            let unshared = path == private::FILE
+                || m.private.is_private(&path)
+                // A file here that the room does not see, such as one git
+                // ignores: the member cannot know it is overwriting it.
+                || (!m.files.contains_key(&path) && std::fs::symlink_metadata(m.root.join(&path)).is_ok());
+            if unshared {
+                return vec![MirrorMsg::Rejected { id, path, reason: "the host does not share that file".into() }];
+            }
             // Free, or held by an agent on the proposing device (its own
             // agent, or its person editing next to that agent).
             let target = ClaimTarget { path: path.clone(), symbol: None };
@@ -209,13 +296,17 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             let Some(m) = ctx.mirror.as_mut() else { return vec![] };
             match judge(m.files.get(&path), &base, holder.as_deref()) {
                 Ok(()) => {
-                    // Record first, so the host's own watcher sees no change.
+                    if let Err(e) = write_file(&m.root, &path, &data, deleted) {
+                        let reason = format!("the host could not write it: {e}");
+                        return vec![MirrorMsg::Rejected { id, path, reason }];
+                    }
+                    // Recorded before the lock is released, so the host's own
+                    // watcher sees no change.
                     if deleted {
                         m.files.remove(&path);
                     } else {
                         m.files.insert(path.clone(), hash(&data));
                     }
-                    write_file(&m.root, &path, &data, deleted);
                     out.push(MirrorMsg::Changed { path, data, deleted, by: agent, proposal: Some(id) });
                 }
                 Err(reason) => out.push(MirrorMsg::Rejected { id, path, reason }),
@@ -224,11 +315,11 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
         // Members only listen to the host.
         (Side::Member, _) if from != m.host => {}
         (Side::Member, MirrorMsg::Index { files, too_large }) => {
-            let (local, _) = scan(&m.root);
+            let local = scan(&m.root, &m.private).files;
             let want: HashMap<String, Hash> = files.into_iter().map(|e| (e.path, e.hash)).collect();
             for p in local.keys() {
                 if !want.contains_key(p) {
-                    write_file(&m.root, p, &[], true);
+                    write_mirror(&m.root, p, &[], true);
                 }
             }
             let fetch: Vec<String> =
@@ -243,7 +334,8 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             for f in files {
                 let Some(p) = safe_path(&f.path) else { continue };
                 if m.files.get(&p) == Some(&hash(&f.data)) {
-                    write_file(&m.root, &p, &f.data, false);
+                    reload_private(m, &p, &f.data);
+                    write_mirror(&m.root, &p, &f.data, false);
                 }
             }
         }
@@ -254,6 +346,7 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             } else {
                 m.files.insert(p.clone(), hash(&data));
             }
+            reload_private(m, &p, &data);
             let ours = proposal.is_some_and(|id| m.pending.remove(&id).is_some());
             if m.inflight.get(&p) == m.files.get(&p) {
                 m.inflight.remove(&p);
@@ -261,7 +354,7 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             // Our own accepted change is on disk already, maybe with newer
             // edits on top; anyone else's is written over the mirror.
             if !ours && !m.inflight.contains_key(&p) {
-                write_file(&m.root, &p, &data, deleted);
+                write_mirror(&m.root, &p, &data, deleted);
             }
             shared.emit(crate::events::ApiEvent::room_kind(
                 &ctx.core.id,
@@ -276,7 +369,7 @@ pub fn handle(ctx: &mut RoomCtx, shared: &Shared, from: DeviceId, msg: MirrorMsg
             if m.files.contains_key(&p) {
                 out.push(MirrorMsg::Fetch { paths: vec![p.clone()] });
             } else {
-                write_file(&m.root, &p, &[], true);
+                write_mirror(&m.root, &p, &[], true);
             }
             let text = format!(
                 "Your change to {path} did not reach the shared working copy: {reason}. Your mirror is back to the host's version."
@@ -307,8 +400,15 @@ fn read_change(root: &Path, path: &str) -> Option<(Vec<u8>, bool)> {
     }
 }
 
-/// A local change seen by a watcher. Returns what to send.
-fn local_change(ctx: &mut RoomCtx, path: &str, agent: Option<AgentRef>) -> Option<MirrorMsg> {
+/// A local change seen by a watcher. Returns what to send. `ignored`: git
+/// ignores the file.
+fn local_change(
+    ctx: &mut RoomCtx,
+    shared: &Shared,
+    path: &str,
+    agent: Option<AgentRef>,
+    ignored: bool,
+) -> Option<MirrorMsg> {
     // Agents finish quickly: when none is mid-turn, credit the local agent
     // that holds the file, if one does.
     let agent = agent.or_else(|| {
@@ -322,8 +422,40 @@ fn local_change(ctx: &mut RoomCtx, path: &str, agent: Option<AgentRef>) -> Optio
             .map(|c| c.owner)
     });
     let m = ctx.mirror.as_mut()?;
+    // What the room already has stays shared: a member's `git` may ignore a
+    // file the host tracks.
+    let known = m.files.contains_key(path) || m.inflight.contains_key(path);
+    if ignored && !known {
+        return None;
+    }
+    // On a member, the host decided to share what the room already has.
+    let host_shares = m.side == Side::Member && known;
+    if m.private.is_private(path) && !host_shares {
+        // Not even that it exists or changed.
+        if m.root.join(path).is_file() {
+            keep_back(m, shared, &ctx.core.id, path, Withheld::Private);
+        } else {
+            m.withheld.remove(path);
+        }
+        return None;
+    }
     let (data, deleted) = read_change(&m.root, path)?;
+    reload_private(m, path, &data);
     let new = (!deleted).then(|| hash(&data));
+    if !deleted
+        && !host_shares
+        && let Some(why) = withhold(&m.private, path, &data)
+    {
+        // The room keeps its last version, but may not build on it.
+        if m.files.contains_key(path)
+            && let Some(h) = new
+        {
+            m.files.insert(path.to_string(), h);
+        }
+        keep_back(m, shared, &ctx.core.id, path, why);
+        return None;
+    }
+    m.withheld.remove(path);
     match m.side {
         Side::Host => {
             if m.files.get(path).copied() == new {
@@ -355,6 +487,14 @@ fn local_change(ctx: &mut RoomCtx, path: &str, agent: Option<AgentRef>) -> Optio
                 deleted,
             })
         }
+    }
+}
+
+/// Records that `path` stays on this device, and says so the first time.
+fn keep_back(m: &mut Mirror, shared: &Shared, room: &polyph_proto::ids::RoomId, path: &str, why: Withheld) {
+    if m.withheld.insert(path.to_string(), why) != Some(why) {
+        let v = json!({ "path": path, "reason": why });
+        shared.emit(crate::events::ApiEvent::room_kind(room, "mirror_withheld", v));
     }
 }
 
@@ -401,10 +541,14 @@ fn start_watcher(root: PathBuf, rt: Arc<RoomRuntime>, shared: Arc<Shared>) -> Op
                 .collect();
             rel.sort();
             rel.dedup();
+            let (r2, asked) = (root.clone(), rel.clone());
+            let ignored = tokio::task::spawn_blocking(move || git_ignored(&r2, &asked))
+                .await
+                .unwrap_or_else(|_| rel.iter().cloned().collect());
             let mut ctx = rt.ctx.lock().await;
             let mut sends = vec![];
             for p in rel {
-                if let Some(m) = local_change(&mut ctx, &p, agent.clone()) {
+                if let Some(m) = local_change(&mut ctx, &shared, &p, agent.clone(), ignored.contains(&p)) {
                     sends.push(m);
                 }
             }
@@ -424,9 +568,18 @@ fn dir_param(dir: &Path) -> Result<PathBuf, ApiError> {
 pub async fn host(daemon: &Arc<Daemon>, room: &str, dir: &Path) -> Result<Value, ApiError> {
     let rt = daemon.find(room).await?;
     let root = dir_param(dir)?;
-    let r2 = root.clone();
-    let (files, too_large) =
-        tokio::task::spawn_blocking(move || scan(&r2)).await.map_err(|e| ApiError::Failed(e.to_string()))?;
+    let private = Private::load(&root);
+    if !private.invalid.is_empty() {
+        // Sharing what someone meant to keep private is worse than stopping.
+        return Err(ApiError::BadRequest(format!(
+            "{} has patterns Polyph cannot read: {}",
+            private::FILE,
+            private.invalid.join(", ")
+        )));
+    }
+    let (r2, p2) = (root.clone(), private.clone());
+    let Scan { files, too_large, withheld } =
+        tokio::task::spawn_blocking(move || scan(&r2, &p2)).await.map_err(|e| ApiError::Failed(e.to_string()))?;
     let me = daemon.shared.identity.device_id();
     let count = files.len();
     let mut ctx = rt.ctx.lock().await;
@@ -440,6 +593,8 @@ pub async fn host(daemon: &Arc<Daemon>, room: &str, dir: &Path) -> Result<Value,
         host: me,
         files,
         too_large: too_large.clone(),
+        withheld: withheld.clone(),
+        private,
         pending: HashMap::new(),
         inflight: HashMap::new(),
         watcher,
@@ -451,7 +606,7 @@ pub async fn host(daemon: &Arc<Daemon>, room: &str, dir: &Path) -> Result<Value,
     })?;
     apply(&rt, &mut ctx, &daemon.shared, fx).await;
     crate::runtime::send(&mut ctx, &RoomMessage::Mirror(idx)).await;
-    Ok(json!({ "root": root, "files": count, "too_large": too_large }))
+    Ok(json!({ "root": root, "files": count, "too_large": too_large, "withheld": withheld }))
 }
 
 /// Opens this member's mirror of the room's shared working copy at `dir`.
@@ -476,6 +631,9 @@ pub async fn open(daemon: &Arc<Daemon>, room: &str, dir: &Path) -> Result<Value,
         host,
         files: HashMap::new(),
         too_large: vec![],
+        withheld: BTreeMap::new(),
+        // The host's own `.polyphignore` adds to this when it arrives.
+        private: Private::default(),
         pending: HashMap::new(),
         inflight: HashMap::new(),
         watcher,
@@ -494,6 +652,7 @@ pub async fn status(rt: &RoomRuntime) -> Value {
             "host": m.host.to_hex(),
             "files": m.files.len(),
             "too_large": m.too_large,
+            "withheld": m.withheld,
             "pending": m.pending.len(),
         }),
     }
@@ -516,6 +675,34 @@ mod tests {
         assert!(judge(Some(&h), &[], None).is_err(), "a new file that already exists");
         assert!(judge(None, &h, None).unwrap_err().contains("no longer exists"));
         assert_eq!(judge(Some(&h), &h, Some("Ann/claude")).unwrap_err(), "Ann/claude holds this file");
+    }
+
+    #[test]
+    fn private_and_ignored_files_are_not_scanned_in() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let p = d.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let token = ["gh", "p_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"].concat();
+        assert!(
+            std::process::Command::new("git").args(["init", "-q"]).current_dir(d.path()).status().unwrap().success()
+        );
+        w(".gitignore", "*.log\n");
+        w("out.log", "x");
+        w(".env", "PIN=1234");
+        w(".env.example", "PIN=");
+        w("src/a.rs", "fn a() {}");
+        w("src/token.txt", &token);
+        w("docs/sample.txt", &token);
+        w(".polyphignore", "!.env.example\n!docs/sample.txt\n");
+        let s = scan(d.path(), &Private::load(d.path()));
+        let mut files: Vec<_> = s.files.keys().map(String::as_str).collect();
+        files.sort_unstable();
+        assert_eq!(files, [".env.example", ".gitignore", ".polyphignore", "docs/sample.txt", "src/a.rs"]);
+        let withheld: Vec<_> = s.withheld.iter().map(|(p, w)| (p.as_str(), *w)).collect();
+        assert_eq!(withheld, [(".env", Withheld::Private), ("src/token.txt", Withheld::Secret)]);
     }
 
     #[test]
