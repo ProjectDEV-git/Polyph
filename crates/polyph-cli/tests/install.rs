@@ -79,6 +79,9 @@ fn install(base: &str, prefix: &Path, path: Option<&OsStr>) -> Output {
     let mut c = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script("install.ps1"));
+        // Started from PowerShell 7 (as on CI), Windows PowerShell inherits its
+        // module path and cannot load its own modules, `Get-FileHash` included.
+        c.env_remove("PSModulePath");
         c
     } else {
         let mut c = Command::new("sh");
