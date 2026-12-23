@@ -99,6 +99,31 @@ function Notice() {
   );
 }
 
+/** Warnings about this device's agents and project; each stays until dismissed. */
+function Warnings() {
+  const l = useT();
+  const app = useApp();
+  const warnings = useS((s) => s.warnings);
+  return (
+    <div role="status" className="max-h-40 shrink-0 overflow-y-auto">
+      {warnings.map((w) => (
+        <div
+          key={JSON.stringify(w)}
+          className="flex items-start gap-3 border-b border-line bg-s2 px-4 py-2 text-sm text-ink"
+        >
+          <p className="min-w-0 flex-1 break-words">
+            {w.label && `${w.label}: `}
+            {l.t(w.key, w.args)}
+          </p>
+          <Button variant="ghost" size="sm" onClick={() => app.dismissWarning(w)}>
+            {l.t("app-dismiss")}
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function Disconnected() {
   const l = useT();
   const app = useApp();
@@ -167,6 +192,7 @@ export function Shell() {
       </aside>
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <Disconnected />
+        <Warnings />
         <Checklist />
         {!roomId ? (
           <StartView />

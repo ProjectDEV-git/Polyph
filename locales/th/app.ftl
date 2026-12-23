@@ -8,6 +8,7 @@ app-view-merges = การรวมโค้ด
 app-view-terminals = เทอร์มินัล
 app-view-whiteboards = ไวต์บอร์ด
 app-view-settings = การตั้งค่า
+app-dismiss = ปิด
 app-switch-room = สลับห้อง
 app-host-or-join = สร้างหรือเข้าร่วมห้อง
 app-people = สมาชิก

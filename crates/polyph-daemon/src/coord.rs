@@ -416,7 +416,7 @@ pub async fn call_tool(h: &Caller, rt: &RoomRuntime, shared: &Shared, tool: &str
         tools::INBOX => Ok(read_inbox(h, rt, shared).await),
         tools::REMEMBER => remember(h, rt, shared, args).await,
         tools::RECALL => recall(h, rt, args).await,
-        tools::FORGET => forget(rt, shared, args).await,
+        tools::FORGET => forget(h, rt, shared, args).await,
         tools::TASKS => list_tasks(h, rt, args).await,
         tools::CREATE_TASK => create_task(h, rt, shared, args).await,
         tools::MOVE_TASK => move_task(h, rt, shared, args).await,
@@ -799,45 +799,58 @@ fn read_text(worktree: &Path, rel: &str) -> Option<String> {
 }
 
 async fn remember(h: &Caller, rt: &RoomRuntime, shared: &Shared, args: &Value) -> ToolResult {
-    #[derive(Deserialize)]
-    struct A {
-        path: String,
-        line: Option<u32>,
-        note: String,
-    }
-    let a: A = arg(args)?;
+    let a: NewNote = arg(args)?;
+    let (id, at) = add_note(rt, shared, &h.worktree, a, h.agent.member, Some(h.agent.label.clone()))
+        .await
+        .map_err(ToolOutput::err)?;
+    Ok(ToolOutput::ok(format!("Pinned note {} to {at}.", &id[..8]), json!({ "id": id })))
+}
+
+/// A note to pin, as the `remember` tool and `memory.add` take it.
+#[derive(Deserialize, Debug)]
+pub struct NewNote {
+    pub path: String,
+    pub line: Option<u32>,
+    pub note: String,
+}
+
+/// Pins a note to a file or line under `worktree`. Returns its id and where it
+/// is pinned.
+pub async fn add_note(
+    rt: &RoomRuntime,
+    shared: &Shared,
+    worktree: &Path,
+    a: NewNote,
+    author: polyph_proto::ids::MemberId,
+    agent: Option<String>,
+) -> Result<(String, String), String> {
     if a.note.trim().is_empty() || a.note.len() > memory::MAX_NOTE {
-        return Err(ToolOutput::err(format!("a note must be 1 to {} bytes", memory::MAX_NOTE)));
+        return Err(format!("a note must be 1 to {} bytes", memory::MAX_NOTE));
     }
-    let path = rel_path(&h.worktree, &a.path).map_err(ToolOutput::err)?;
+    let path = rel_path(worktree, &a.path)?;
     let path = path.split('#').next().unwrap_or_default().to_string();
     let anchor = match a.line {
         Some(l) => {
-            let content = read_text(&h.worktree, &path)
-                .ok_or_else(|| ToolOutput::err(format!("cannot read {path} to pin a line")))?;
-            Some(memory::make_anchor(&content, l).ok_or_else(|| ToolOutput::err(format!("{path} has no line {l}")))?)
+            let content = read_text(worktree, &path).ok_or_else(|| format!("cannot read {path} to pin a line"))?;
+            Some(memory::make_anchor(&content, l).ok_or_else(|| format!("{path} has no line {l}"))?)
         }
         None => None,
     };
-    let id = ObjectId::random().map_err(|e| ToolOutput::err(e.to_string()))?.to_hex();
+    let id = ObjectId::random().map_err(|e| e.to_string())?.to_hex();
     let note = MemoryNote {
         id: id.clone(),
         path: path.clone(),
         line: a.line,
         anchor,
         text: polyph_core::redact::redact(a.note.trim()).into_owned(),
-        author: h.agent.member.to_hex(),
-        agent: Some(h.agent.label.clone()),
+        author: author.to_hex(),
+        agent,
         at: shared.clock.now(),
     };
     let mut ctx = rt.ctx.lock().await;
-    let fx = ctx
-        .core
-        .change_doc(DocName::Memory, |d| memory::put_note(d, &note))
-        .map_err(|e| ToolOutput::err(e.to_string()))?;
+    let fx = ctx.core.change_doc(DocName::Memory, |d| memory::put_note(d, &note)).map_err(|e| e.to_string())?;
     apply(rt, &mut ctx, shared, fx).await;
-    let at = a.line.map(|l| format!("{path}:{l}")).unwrap_or(path);
-    Ok(ToolOutput::ok(format!("Pinned note {} to {at}.", &id[..8]), json!({ "id": id })))
+    Ok((id, a.line.map(|l| format!("{path}:{l}")).unwrap_or(path)))
 }
 
 /// Notes for `path` placed against the files in `worktree`.
@@ -906,29 +919,49 @@ async fn recall(h: &Caller, rt: &RoomRuntime, args: &Value) -> ToolResult {
     Ok(ToolOutput::ok(text, json!({ "notes": data })))
 }
 
-async fn forget(rt: &RoomRuntime, shared: &Shared, args: &Value) -> ToolResult {
+async fn forget(h: &Caller, rt: &RoomRuntime, shared: &Shared, args: &Value) -> ToolResult {
     #[derive(Deserialize)]
     struct A {
         id: String,
     }
     let a: A = arg(args)?;
-    let want = a.id.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    // Another person's note may be what steers this agent, so text it reads
+    // must not be able to talk it into deleting that note (SEC-23).
+    let id = remove_note(rt, shared, &a.id, Some(h.agent.member)).await.map_err(ToolOutput::err)?;
+    Ok(ToolOutput::ok(format!("Deleted note {}.", &id[..8.min(id.len())]), json!({ "id": id })))
+}
+
+/// Deletes the note whose id starts with `id`, and returns its whole id. With
+/// `only`, the note must be that member's or their agents'.
+pub async fn remove_note(
+    rt: &RoomRuntime,
+    shared: &Shared,
+    id: &str,
+    only: Option<polyph_proto::ids::MemberId>,
+) -> Result<String, String> {
+    let want = id.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
     let mut ctx = rt.ctx.lock().await;
     let all = memory::notes(ctx.core.doc(&DocName::Memory));
     let found: Vec<&MemoryNote> = all.iter().filter(|n| !want.is_empty() && n.id.starts_with(&want)).collect();
-    let id = match found.as_slice() {
-        [n] => n.id.clone(),
-        [] => return Err(ToolOutput::err(format!("no note {}", a.id))),
-        _ => return Err(ToolOutput::err("that id matches several notes; give more of it")),
+    let note = match found.as_slice() {
+        [n] => *n,
+        [] => return Err(format!("no note {id}")),
+        _ => return Err("that id matches several notes; give more of it".into()),
     };
+    if only.is_some_and(|m| m.to_hex() != note.author) {
+        return Err(format!(
+            "note {} belongs to someone else in the room, so an agent cannot delete it; a person can, with `polyph memory remove {0}`",
+            &note.id[..8.min(note.id.len())]
+        ));
+    }
     let fx = ctx
         .core
         .change_doc(DocName::Memory, |d| {
-            memory::remove_note(d, &id);
+            memory::remove_note(d, &note.id);
         })
-        .map_err(|e| ToolOutput::err(e.to_string()))?;
+        .map_err(|e| e.to_string())?;
     apply(rt, &mut ctx, shared, fx).await;
-    Ok(ToolOutput::ok(format!("Deleted note {}.", &id[..8.min(id.len())]), json!({ "id": id })))
+    Ok(note.id.clone())
 }
 
 #[cfg(test)]

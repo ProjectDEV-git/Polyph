@@ -50,6 +50,14 @@ export const ALL = 4095;
 
 export type Load = "loading" | "ready" | "error";
 
+/** A warning from the daemon about this device's agents or project. */
+export interface Warning {
+  key: string;
+  /** The agent it is about, or "". */
+  label: string;
+  args: Record<string, string>;
+}
+
 export interface State {
   conn: ConnState;
   me: Whoami | null;
@@ -75,6 +83,8 @@ export interface State {
   load: Record<number, Load>;
   /** A short notice (an action's result or a notification). */
   notice: { text: string; at: number } | null;
+  /** Warnings that stay until dismissed, as a message key and its values. */
+  warnings: Warning[];
 }
 
 const initial: State = {
@@ -100,6 +110,7 @@ const initial: State = {
   view: "chat",
   load: {},
   notice: null,
+  warnings: [],
 };
 
 type Ev = { room?: string | null; event?: Record<string, any> };
@@ -163,6 +174,7 @@ function b64(s: string): Uint8Array {
 }
 
 /** A list from the daemon, or empty when the reply is not one. */
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const arr = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 
 export class Store {
@@ -217,6 +229,17 @@ export class Store {
       );
   }
 
+  /** Shows a warning until dismissed; the daemon repeats some, so each shows once. */
+  warn(w: Warning) {
+    const same = JSON.stringify(w);
+    if (!this.state.warnings.some((x) => JSON.stringify(x) === same))
+      this.set({ warnings: [...this.state.warnings, w] });
+  }
+
+  dismissWarning(w: Warning) {
+    this.set({ warnings: this.state.warnings.filter((x) => x !== w) });
+  }
+
   handleEvent(params: unknown) {
     const ev = params as Ev;
     const e = ev.event ?? {};
@@ -231,6 +254,24 @@ export class Store {
       this.say(String(e.notification.text));
       this.onNotification(String(e.notification.text), String(e.notification.kind ?? ""));
     }
+    if (e.type === "agent_warning" && typeof e.key === "string")
+      this.warn({
+        key: e.key,
+        label: str(e.label),
+        args: { sandbox: str(e.sandbox), branch: str(e.branch) },
+      });
+    if (e.type === "project_untrusted")
+      this.warn({
+        key: "project-untrusted-hint",
+        label: "",
+        args: {
+          file: str(e.file),
+          dir: str(e.dir),
+          ignored: arr<string>(e.ignored).join(", "),
+        },
+      });
+    if (e.type === "mirror_withheld")
+      this.warn({ key: "file-withheld", label: "", args: { path: str(e.path) } });
     if (e.type === "doc_changed" && e.doc && typeof e.doc === "object" && "whiteboard" in e.doc) {
       for (const f of this.boardSubs) f(e.doc.whiteboard);
     }

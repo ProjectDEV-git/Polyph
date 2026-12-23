@@ -142,6 +142,23 @@ pub enum TaskCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum MemoryCmd {
+    Add {
+        /// The file or directory, and optionally a line: `src/lib.rs:42`.
+        at: String,
+        note: String,
+        #[arg(long)]
+        room: Option<String>,
+    },
+    Remove {
+        /// The note's id, or the start of it, as `polyph memory` shows it.
+        id: String,
+        #[arg(long)]
+        room: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum GithubCmd {
     Connect {
         /// GitHub Enterprise API URL.
@@ -568,8 +585,64 @@ pub async fn merge(ctx: &Ctx, api: &mut Api, room: Option<String>) -> anyhow::Re
     Ok(())
 }
 
-pub async fn memory(ctx: &Ctx, api: &mut Api, path: Option<String>, room: Option<String>) -> anyhow::Result<()> {
+fn short_id(v: &Value) -> String {
+    v["id"].as_str().unwrap_or_default().chars().take(8).collect()
+}
+
+/// Splits `path:line`, unless a file really has that name.
+fn split_line(at: &str) -> (&str, Option<u32>) {
+    match at.rsplit_once(':') {
+        Some((p, n)) if !p.is_empty() && !std::path::Path::new(at).exists() => match n.parse() {
+            Ok(n) => (p, Some(n)),
+            Err(_) => (at, None),
+        },
+        _ => (at, None),
+    }
+}
+
+pub async fn memory(
+    ctx: &Ctx,
+    api: &mut Api,
+    cmd: Option<MemoryCmd>,
+    path: Option<String>,
+    room: Option<String>,
+) -> anyhow::Result<()> {
     let l = &ctx.l;
+    match cmd {
+        Some(MemoryCmd::Add { at, note, room }) => {
+            let (path, line) = split_line(&at);
+            // The path is relative to where the person is, the note to the repository.
+            let full = polyph_git::canonical(std::path::Path::new(path))
+                .map_err(|_| anyhow::anyhow!(tr!(l, "memory-no-file", path = path)))?;
+            let cwd = polyph_git::canonical(&std::env::current_dir()?)?;
+            let dir = polyph_git::Repo::open(&cwd).map(|r| r.root().to_path_buf()).unwrap_or(cwd);
+            let mut path = full.to_string_lossy().into_owned();
+            if full.is_dir() {
+                path.push('/');
+            }
+            let room = ctx.room(api, room).await?;
+            let p = json!({ "room": room, "dir": dir, "path": path, "line": line, "note": note });
+            let v = call(api, "memory.add", p).await?;
+            if ctx.json {
+                ctx.print_json(&v);
+            } else {
+                let id = short_id(&v);
+                ctx.out(tr!(l, "memory-added", id = id, at = v["at"].as_str().unwrap_or_default()));
+            }
+            return Ok(());
+        }
+        Some(MemoryCmd::Remove { id, room }) => {
+            let room = ctx.room(api, room).await?;
+            let v = call(api, "memory.remove", json!({ "room": room, "id": id })).await?;
+            if ctx.json {
+                ctx.print_json(&v);
+            } else {
+                ctx.out(tr!(l, "memory-removed", id = short_id(&v)));
+            }
+            return Ok(());
+        }
+        None => {}
+    }
     let room = ctx.room(api, room).await?;
     let v = call(api, "memory.list", json!({ "room": room, "path": path.unwrap_or_default() })).await?;
     if ctx.json {
@@ -585,8 +658,15 @@ pub async fn memory(ctx: &Ctx, api: &mut Api, path: Option<String>, room: Option
             Some(line) => format!("{}:{line}", n["path"].as_str().unwrap_or_default()),
             None => n["path"].as_str().unwrap_or_default().to_string(),
         };
-        let by = n["agent"].as_str().unwrap_or_default();
-        ctx.out(tr!(l, "memory-line", at = at, text = n["text"].as_str().unwrap_or_default(), by = by));
+        let by = n["by"].as_str().unwrap_or_default();
+        ctx.out(tr!(
+            l,
+            "memory-line",
+            id = short_id(&n),
+            at = at,
+            text = n["text"].as_str().unwrap_or_default(),
+            by = by
+        ));
     }
     Ok(())
 }

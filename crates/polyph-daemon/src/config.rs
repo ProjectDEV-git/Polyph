@@ -42,6 +42,9 @@ pub struct UserConfig {
     /// Minutes between background fetches of folders linked to rooms; 0 turns
     /// them off (see `sync`).
     pub auto_fetch: u32,
+    /// Port for rooms hosted with `--lan`, so a firewall rule can name it; 0
+    /// takes any free port.
+    pub lan_port: u16,
 }
 
 impl Default for UserConfig {
@@ -57,6 +60,7 @@ impl Default for UserConfig {
             host_rooms: vec![],
             cloud: DEFAULT_CLOUD.into(),
             auto_fetch: 5,
+            lan_port: 0,
         }
     }
 }
@@ -98,6 +102,11 @@ impl UserConfig {
                     .parse()
                     .map_err(|_| anyhow::anyhow!("auto_fetch is minutes between fetches, or 0 for never"))?
             }
+            "lan_port" => {
+                self.lan_port = value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("lan_port must be a port number, or 0 for any free port"))?
+            }
             "cloud" => {
                 if !(value.starts_with("https://") || value.starts_with("http://")) {
                     anyhow::bail!("cloud must be an https:// URL, for example https://api.example.com");
@@ -113,7 +122,7 @@ impl UserConfig {
             }
             other => {
                 anyhow::bail!(
-                    "unknown setting {other}; known: name, relay, lang, theme, api_port, host_workdir, cloud, auto_fetch"
+                    "unknown setting {other}; known: name, relay, lang, theme, api_port, host_workdir, cloud, auto_fetch, lan_port"
                 )
             }
         }
@@ -129,6 +138,7 @@ impl UserConfig {
             "theme" => Some(self.theme.clone()),
             "api_port" => Some(self.api_port.to_string()),
             "auto_fetch" => Some(self.auto_fetch.to_string()),
+            "lan_port" => Some(self.lan_port.to_string()),
             "cloud" => Some(self.cloud.clone()),
             "host_workdir" => self.host_workdir.clone(),
             _ => None,

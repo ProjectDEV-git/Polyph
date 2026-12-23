@@ -8,6 +8,7 @@ app-view-merges = 合并
 app-view-terminals = 终端
 app-view-whiteboards = 白板
 app-view-settings = 设置
+app-dismiss = 关闭
 app-switch-room = 切换房间
 app-host-or-join = 创建或加入房间
 app-people = 成员
