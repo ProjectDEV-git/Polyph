@@ -153,6 +153,35 @@ async fn router_switches_the_model_before_the_first_turn() {
     assert_eq!(reqs[0]["model"], "routed-model", "{reqs:?}");
 }
 
+/// Budgets decide each turn's model: a tight budget steps the agent down, and
+/// raising the budget steps it back up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn router_follows_the_budget_down_and_up() {
+    let model = FakeModel::start((0..3).map(|_| Reply::Text("ok".into())).collect()).await.unwrap();
+    let (h, rid, dir) = setup(&model, &[]).await;
+    std::fs::write(
+        dir.path().join("polyph.toml"),
+        "[router.tiers.local]\nsmall = \"cheap-model\"\nstandard = \"usual-model\"\n",
+    )
+    .unwrap();
+    let start = json!({ "room": rid, "kind": "local", "cwd": dir.path(), "preset": "auto" });
+    let id = h.nodes[0].call("agent.start", start).await.unwrap()["id"].as_str().unwrap().to_string();
+    let turn = || h.nodes[0].call("agent.prompt", json!({ "agent": id, "text": "say ok" }));
+    let budget = |tokens: u64| {
+        let b = json!([{ "scope": "room", "limit": { "unit": "tokens", "amount": tokens } }]);
+        h.nodes[0].call("budget.set", json!({ "room": rid, "budgets": b }))
+    };
+    let used = turn().await.unwrap()["usage"].clone();
+    let used = used["input_tokens"].as_u64().unwrap() + used["output_tokens"].as_u64().unwrap();
+    // 90% used: tight, but not over.
+    budget(used * 10 / 9 + 1).await.unwrap();
+    turn().await.unwrap();
+    budget(used * 1000).await.unwrap();
+    turn().await.unwrap();
+    let models: Vec<_> = model.requests().iter().map(|r| r["model"].as_str().unwrap().to_string()).collect();
+    assert_eq!(models, ["usual-model", "cheap-model", "usual-model"]);
+}
+
 /// Opt-in: a real model through Ollama. Run with POLYPH_SMOKE=1 and Ollama
 /// serving POLYPH_SMOKE_MODEL (default qwen2.5-coder:7b) on localhost:11434.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
