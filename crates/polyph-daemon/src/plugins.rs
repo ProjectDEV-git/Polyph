@@ -120,7 +120,7 @@ async fn run_in(
         worktree: work.to_path_buf(),
         writable: vec![],
         tmp: Some(scratch.join("tmp")),
-        hidden: Policy::default_hidden(&shared.paths.home),
+        hidden: crate::agents::hidden_paths(shared, &[]),
         read_only: vec![],
         git_writable: vec![],
         proxy_tcp: Some(proxy.tcp),

@@ -811,7 +811,7 @@ async fn run_checks_in(shared: &Arc<Shared>, project: &ProjectConfig, wt: &Path)
         worktree: wt.to_path_buf(),
         writable: vec![],
         tmp: Some(tmp.clone()),
-        hidden: Policy::default_hidden(&shared.paths.home),
+        hidden: agents::hidden_paths(shared, &[]),
         read_only: git.read_only,
         git_writable: vec![],
         proxy_tcp: Some(proxy.tcp),

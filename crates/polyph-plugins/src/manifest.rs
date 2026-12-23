@@ -78,7 +78,8 @@ impl Hook {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
-    /// Exact hosts or `*.suffix` wildcards, as in `[sandbox] allow_hosts`.
+    /// Exact hosts or `*.suffix` wildcards, on ports 80 and 443 or the one
+    /// named (`host:port`), as in `[sandbox] allow_hosts`.
     #[serde(default)]
     pub hosts: Vec<String>,
 }
@@ -136,10 +137,11 @@ impl Manifest {
             }
         }
         for h in &self.permissions.hosts {
-            let bare = h.trim_start_matches("*.");
+            let name = h.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(h.as_str(), |(n, _)| n);
+            let bare = name.trim_start_matches("*.");
             if bare.is_empty() || bare.contains(['/', ':', ' ', '*']) {
                 return Err(Error::Invalid(format!(
-                    "permission host \"{h}\" must be a host name like api.example.com"
+                    "permission host \"{h}\" must be a host name like api.example.com or api.example.com:8443"
                 )));
             }
         }
@@ -183,7 +185,7 @@ on = ["merge_queue"]
 command = "sh"
 args = ["hook.sh"]
 [permissions]
-hosts = ["api.example.com", "*.example.org"]
+hosts = ["api.example.com", "*.example.org", "db.example.com:5432"]
 "#;
 
     #[test]

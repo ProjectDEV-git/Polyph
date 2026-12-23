@@ -85,12 +85,39 @@ impl Policy {
                 ".cargo/credentials.toml",
                 ".cargo/credentials",
                 ".local/share/keyrings",
+                ".password-store",
+                ".config/op",
+                ".vault-token",
+                ".terraform.d/credentials.tfrc.json",
+                // Shell and database histories hold pasted passwords.
+                ".bash_history",
+                ".zsh_history",
+                ".local/share/fish/fish_history",
+                ".python_history",
+                ".node_repl_history",
+                ".psql_history",
+                ".mysql_history",
+                // Browser profiles hold cookies and saved passwords.
+                ".mozilla",
+                ".config/google-chrome",
+                ".config/chromium",
+                ".config/BraveSoftware",
+                ".config/microsoft-edge",
+                ".config/vivaldi",
+                ".var/app/org.mozilla.firefox",
+                ".var/app/com.google.Chrome",
+                "snap/firefox",
+                "snap/chromium",
             ] {
                 v.push(home.join(d));
             }
             if cfg!(target_os = "macos") {
                 v.push(home.join("Library/Keychains"));
-                v.push(home.join("Library/Application Support/com.apple.TCC"));
+                for d in ["com.apple.TCC", "Google/Chrome", "Firefox", "BraveSoftware", "Microsoft Edge", "Arc"] {
+                    v.push(home.join("Library/Application Support").join(d));
+                }
+                v.push(home.join("Library/Safari"));
+                v.push(home.join("Library/Cookies"));
             }
         }
         v
@@ -434,6 +461,9 @@ fn wrap_inner(mech: Mechanism, policy: &Policy, program: &str, args: &[String]) 
             for w in policy.writable_all() {
                 a.extend(["--write".into(), w.to_string_lossy().into_owned()]);
             }
+            for h in policy.hidden.iter().filter(|h| h.exists()) {
+                a.extend(["--hide".into(), h.to_string_lossy().into_owned()]);
+            }
             a.push("--".into());
             a.push(program.into());
             a.extend(args.iter().cloned());
@@ -712,17 +742,26 @@ pub struct Availability {
 /// and use io_uring (SEC-14).
 pub const NO_SECCOMP: &str = "sandbox-warning-no-seccomp";
 
-fn landlock_availability(landlock: bool, seccomp: bool) -> Availability {
-    let (detail, warnings) = match (landlock, seccomp) {
-        (true, true) => ("Landlock is enforced by this kernel; seccomp blocks Unix sockets", vec![]),
-        (true, false) => (
+/// `net`: the kernel can limit TCP too, without which Landlock is not used
+/// (SEC-15).
+fn landlock_availability(landlock: bool, net: bool, seccomp: bool) -> Availability {
+    let (detail, warnings) = match (landlock, net, seccomp) {
+        (true, true, true) => {
+            ("Landlock is enforced by this kernel; seccomp blocks Unix sockets and any network but TCP", vec![])
+        }
+        (true, true, false) => (
             "Landlock is enforced by this kernel, but there is no seccomp filter: agents can reach host IPC (the \
-             session bus, ssh-agent, docker.sock) over Unix sockets",
+             session bus, ssh-agent, docker.sock) over Unix sockets, and the network over UDP",
             vec![NO_SECCOMP.to_string()],
+        ),
+        (true, false, _) => (
+            "Landlock in this kernel cannot limit the network (Linux 6.7 or later can), so agents would reach any \
+             host; install bubblewrap",
+            vec![],
         ),
         _ => ("Landlock is not available in this kernel", vec![]),
     };
-    Availability { mechanism: Mechanism::Landlock, available: landlock, detail: detail.into(), warnings }
+    Availability { mechanism: Mechanism::Landlock, available: landlock && net, detail: detail.into(), warnings }
 }
 
 /// Which mechanisms this machine supports, best first.
@@ -766,7 +805,7 @@ pub fn detect(helper: &[String]) -> Vec<Availability> {
             warnings: bwrap_warnings,
         });
         let ll = probe("landlock");
-        v.push(landlock_availability(ll, ll && seccomp_ok));
+        v.push(landlock_availability(ll, ll && probe("landlock-net"), seccomp_ok));
     }
     if cfg!(target_os = "macos") {
         let ok = Path::new("/usr/bin/sandbox-exec").exists();
@@ -967,11 +1006,14 @@ mod seatbelt_tests {
     /// Landlock without seccomp still starts agents, but says what is open.
     #[test]
     fn landlock_without_seccomp_is_reported() {
-        let a = landlock_availability(true, false);
+        let a = landlock_availability(true, true, false);
         assert!(a.available && a.warnings == [NO_SECCOMP], "{a:?}");
-        let a = landlock_availability(true, true);
+        let a = landlock_availability(true, true, true);
         assert!(a.available && a.warnings.is_empty() && a.detail.contains("seccomp blocks"), "{a:?}");
-        assert!(landlock_availability(false, false).warnings.is_empty());
+        assert!(landlock_availability(false, false, false).warnings.is_empty());
+        // SEC-15: a kernel that limits files but not TCP is refused.
+        let a = landlock_availability(true, false, true);
+        assert!(!a.available && a.detail.contains("bubblewrap"), "{a:?}");
     }
 
     #[test]

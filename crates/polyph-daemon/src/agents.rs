@@ -501,6 +501,21 @@ fn find_def(defs: &[AgentDef], kind: &str) -> Result<AgentDef, ApiError> {
     })
 }
 
+/// What a sandboxed program must not read: the usual secret locations and the
+/// folders where the built-in agents keep their logins and history, except
+/// `own`, the ones the program itself uses (SEC-18).
+pub fn hidden_paths(shared: &Shared, own: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v = Policy::default_hidden(&shared.paths.home);
+    let logins = registry::all(&BTreeMap::new()).into_iter().flat_map(|d| d.config.writable);
+    v.extend(
+        logins
+            .map(|w| registry::expand(&w))
+            .filter(|w| !w.components().any(|c| c.as_os_str() == ".cache"))
+            .filter(|w| !own.iter().any(|o| o.starts_with(w) || w.starts_with(o))),
+    );
+    v
+}
+
 pub fn mechanism(shared: &Shared, project: &ProjectConfig) -> Result<Mechanism, ApiError> {
     if let Some(m) = shared.opts.sandbox {
         return Ok(m);
@@ -630,11 +645,12 @@ pub async fn start(shared: Arc<Shared>, agents: &Agents, rt: Arc<RoomRuntime>, p
     {
         crate::folders::mark_git_exposed(&shared.paths.home, r.root())?;
     }
+    let hidden = hidden_paths(&shared, &writable);
     let policy = Policy {
         worktree: worktree.clone(),
         writable,
         tmp: Some(tmp.join("tmp")),
-        hidden: Policy::default_hidden(&shared.paths.home),
+        hidden,
         read_only: git.read_only,
         git_writable: if enforced { git.writable } else { vec![] },
         proxy_tcp: Some(proxy.tcp),
