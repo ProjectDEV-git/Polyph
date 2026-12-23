@@ -5,6 +5,7 @@ update-not-archive = polyph ตัวนี้ ({ $path }) ไม่ได้ต
 update-no-release = ไม่พบรุ่นที่เผยแพร่ที่ github.com/{ $repo }
 update-no-build = รุ่นนี้ไม่มีไฟล์สำหรับระบบนี้ ({ $target })
 update-unreachable = ตรวจหาอัปเดตไม่ได้: { $error }
+update-insecure = คำเตือน: { $base } ไม่ได้เข้ารหัส เครือข่ายจึงแก้ไขได้ทั้งไฟล์และผลรวมตรวจสอบ ให้ใช้ที่อยู่ https:// แทน
 update-available = มี polyph { $version } ให้อัปเดตแล้ว (คุณใช้ { $current }) สั่ง `polyph update` เพื่อติดตั้ง
 update-current = polyph { $version } เป็นรุ่นล่าสุดแล้ว
 update-downloading = กำลังดาวน์โหลด { $file }

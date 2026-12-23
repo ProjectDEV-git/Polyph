@@ -19,6 +19,9 @@ $target = "$arch-pc-windows-msvc"
 
 if ($env:POLYPH_INSTALL_BASE) {
   $base = $env:POLYPH_INSTALL_BASE
+  if ($base -like 'http://*') {
+    Write-Warning "$base is not encrypted, so the network can change both the files and their checksums. Use an https:// address."
+  }
 } else {
   if ($Version -eq 'latest') {
     $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'polyph-install' }
@@ -27,7 +30,8 @@ if ($env:POLYPH_INSTALL_BASE) {
   $base = "https://github.com/$Repo/releases/download/$Version"
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("polyph-" + [Guid]::NewGuid())
+# Everything is unpacked inside the prefix, so putting it in place is renames only.
+$tmp = Join-Path $Prefix (".polyph-install-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
   $sums = Join-Path $tmp 'SHA256SUMS'
@@ -43,16 +47,39 @@ try {
 
   Expand-Archive $zip -DestinationPath $tmp
   $src = Join-Path $tmp ($archive -replace '\.zip$', '')
-  New-Item -ItemType Directory -Force -Path (Join-Path $Prefix 'bin'), (Join-Path $Prefix 'share') | Out-Null
-  Copy-Item (Join-Path $src 'bin\*') (Join-Path $Prefix 'bin') -Force
-  $share = Join-Path $Prefix 'share\polyph'
-  if (Test-Path $share) { Remove-Item $share -Recurse -Force }
-  Copy-Item (Join-Path $src 'share\polyph') $share -Recurse
+  $old = Join-Path $tmp 'old'
+  $failed = Join-Path $tmp 'failed'
+  foreach ($d in $Prefix, $old, $failed) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $d 'bin'), (Join-Path $d 'share') | Out-Null
+  }
+  $files = 'bin/polyph.exe', 'bin/polyph-relay.exe', 'share/polyph'
+  foreach ($f in $files) {
+    if (-not (Test-Path (Join-Path $src $f))) { throw "The archive has no $f." }
+  }
+  # Windows can rename a running program, not replace it. The old files stay in
+  # $tmp until every new one is in place, and go back if one cannot be replaced.
+  $moved = @()
+  $placed = @()
+  try {
+    foreach ($f in $files) {
+      if (Test-Path (Join-Path $Prefix $f)) {
+        Move-Item (Join-Path $Prefix $f) (Join-Path $old $f)
+        $moved += $f
+      }
+      Move-Item (Join-Path $src $f) (Join-Path $Prefix $f)
+      $placed += $f
+    }
+  } catch {
+    $why = $_.Exception.Message
+    foreach ($f in $placed) { Move-Item (Join-Path $Prefix $f) (Join-Path $failed $f) }
+    foreach ($f in $moved) { Move-Item (Join-Path $old $f) (Join-Path $Prefix $f) }
+    throw "The new files could not be put in place, so nothing was changed: $why"
+  }
 
   $bin = Join-Path $Prefix 'bin'
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
   if (-not (($userPath -split ';') -contains $bin)) {
-    [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$bin"), 'User')
+    [Environment]::SetEnvironmentVariable('Path', ("$userPath".TrimEnd(';') + ";$bin"), 'User')
     Write-Host "Added $bin to your PATH; open a new terminal to use it."
   }
   Write-Host ("Installed " + (& (Join-Path $bin 'polyph.exe') --version) + " to $bin")
