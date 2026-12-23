@@ -191,8 +191,12 @@ without TLS, content stays end-to-end encrypted; TLS protects metadata.
 
 Agents are untrusted code. Every agent and everything it spawns runs in a
 sandbox (bubblewrap or Landlock + seccomp on Linux, Seatbelt on macOS, a
-restricted token and job object on Windows, or a rootless container when
-enabled) that limits writes to its worktree and temp directories. Outbound
+low integrity level and job object on Windows, or a rootless container when
+enabled) that limits writes to its worktree and temp directories. Under
+bubblewrap, Landlock and Seatbelt it also cannot read a list of hidden
+paths: Polyph's own data, SSH and cloud credentials, shell histories,
+browser profiles and other agents' logins. On Windows those stay readable
+(SEC-17). Outbound
 network goes through the daemon's allowlisting proxy; anything else becomes an
 approval request. `polyph sandbox test` reports which protections work on a
 given machine. See `docs/sandbox.md` (M3).
@@ -406,12 +410,24 @@ so install only plugins you trust. They are not signed yet (`STUBS.md`).
 
 ### Secrets in shared content
 
-Before diffs, file mirrors, tool output, terminal streams or chat leave a
-member's daemon, a redactor (gitleaks default rules plus `.env`-style
-detection) replaces matches with `[redacted: <rule>]`. Paths in
-`.polyphignore` (default: `.env*`, `*.pem`, `*.key`, `id_*`, `.aws/`,
-`.ssh/`) are never shared. Redaction is a safety net; it cannot recognize
-every secret.
+Before diffs, tool output, terminal streams or chat leave a member's
+daemon, a redactor (rules for private keys, known token formats and
+`.env`-style values) replaces matches with `[REDACTED:<rule>]`.
+
+Some files are never shared at all: those git ignores, those matching a
+built-in list (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_dsa*`,
+`id_ecdsa*`, `id_ed25519*`, `.aws/`, `.ssh/`), and those a `.polyphignore`
+at the root of the working copy adds. It uses gitignore's patterns;
+`!pattern` lifts a built-in one, such as `!.env.example`. In diffs these
+files show as `[REDACTED:private-file]`. Hosted mode does not send them,
+nor any file holding a private key or a known token format; it leaves such
+a file out whole, since a member's edit to a redacted copy would overwrite
+the real one. The host sees what was left out (`polyph host --mode hosted`,
+`mirror.status`) and refuses changes to those files from members. While
+hosting, edits to `.polyphignore` can only add patterns, so an agent cannot
+lift one; host again to apply a removal.
+
+Redaction is a safety net; it cannot recognize every secret.
 
 ## Not protected
 

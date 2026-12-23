@@ -5,6 +5,54 @@ GitHub release page.
 
 ## Unreleased
 
+- **A model router.** `[router]` in `polyph.toml` sends each agent's task to
+  a small, standard or frontier model by task kind, and moves an agent to a
+  cheaper one as a budget runs out. It chooses again at the start of every
+  turn, so an agent goes back to its usual model once the budget is raised
+  or a new period starts. `polyph status` shows the model in use.
+- **Hosted mode no longer shares secrets** (SEC-19). Editing a gitignored
+  file, such as `.env`, while hosting sent it to every member: only the
+  first copy checked git's ignore rules. Now ignored files never leave the
+  host, and neither do `.env*`, `*.pem`, `*.key`, SSH keys, `.aws/`,
+  `.ssh/`, anything a `.polyphignore` lists, or a file that holds a private
+  key or a known kind of token. `polyph host --mode hosted` names each file
+  it kept back. `!pattern` in `.polyphignore` shares one anyway. If an older
+  version hosted a folder with secrets in it, treat them as seen by the
+  room's members and replace them.
+- **Diffs hide private files.** The same files show as
+  `[REDACTED:private-file]` in agents' transcripts and in reviews.
+- **Terminals redact more** (SEC-20): keys split across several writes,
+  output that is not valid UTF-8, and values colored by the program.
+- **Agents without bubblewrap no longer read hidden folders** (SEC-15). The
+  Landlock fallback on Linux now keeps `~/.ssh`, cloud credentials and
+  Polyph's own data from agents, and refuses UDP and raw sockets. It needs
+  Linux 6.7: on older kernels, such as Debian 12 and Ubuntu 22.04, **agents
+  no longer start until you install bubblewrap**.
+- **More is hidden from agents everywhere** (SEC-18): shell and database
+  histories, browser profiles, password stores, package registry and GitHub
+  CLI logins, and the login folders of other agents.
+- **Allowed hosts pass on ports 80 and 443 only.** Name another port with
+  `host:port` in `allow_hosts` or a plugin's manifest. IP addresses and
+  `localhost` still pass on any port, for local model servers.
+- **Warnings you can see.** `polyph` and the browser client now show when an
+  agent's sandbox does not protect your git settings, when a task's commits
+  could not be copied, and when `polyph.toml` is not trusted. Each stays
+  until you dismiss it. Before, they appeared only in the output of
+  `polyph agent start` and the daemon's log.
+- **`polyph memory add` and `polyph memory remove`.** Pin a note to a file,
+  a folder or a line (`polyph memory add src/lib.rs:42 "..."`) and delete
+  one by the id `polyph memory` now shows.
+- **Agents delete only their own person's notes** (SEC-23), so text an agent
+  reads cannot talk it into deleting a teammate's.
+- **`polyph host --lan --lan-port 47900`** keeps the LAN relay on one port,
+  so a firewall rule keeps working. `polyph config set lan_port 47900` makes
+  it the default.
+- **A failed install or update puts the old version back** (SEC-22), and an
+  install script cut off part-way runs nothing. Both warn about `http://`
+  download addresses.
+
+## 0.2.0
+
 - **`polyph status` shows who is waiting to join.** Before, it said "No
   approvals waiting." while someone knocked, so a host who had closed the
   `polyph start` terminal had no sign of them. Each person waiting is now

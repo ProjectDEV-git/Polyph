@@ -77,8 +77,6 @@ later.
 - In a LAN room that is also connected to the internet relay
   (`polyph host --lan --bridge`), people who joined earlier can take part
   from outside the LAN, but a new person outside the LAN cannot join yet.
-- The LAN relay picks a new port each time it starts, so a firewall rule for
-  it does not survive a restart.
 - Changing your display name after joining is not possible yet.
 
 ### Spectators
@@ -142,9 +140,11 @@ later.
 
 ### Sandbox
 
-- On Linux without bubblewrap, the Landlock fallback limits files and TCP
-  connections but has no seccomp filter (raw sockets and UDP are not
-  blocked). With bubblewrap installed, the network is isolated fully.
+- On Linux without bubblewrap, agents need kernel 6.7 or newer; on Debian 12
+  and Ubuntu 22.04, install bubblewrap. The fallback (Landlock) also breaks
+  tools that use Unix sockets, and an agent cannot read a file created
+  directly in your home folder after it started. bubblewrap avoids all of
+  this.
 - On Windows, agents can write only to their worktree and allowed paths, but
   can read hidden paths, and the network is steered only through proxy
   settings. Plugins there are only partly contained.

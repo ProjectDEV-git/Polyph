@@ -726,6 +726,14 @@ Summary:
   `AF_UNIX` connects); run the self-test before the first agent and refuse
   mechanisms that fail it.
 - Wire change: no.
+- Status: fixed. The network rule is a hard requirement (Linux 6.7; older
+  kernels need bubblewrap, and say so), hidden paths are left out of what
+  the helper grants, and the seccomp filter refuses every internet socket
+  but TCP, with `MSG_FASTOPEN`. Tests: `crates/polyph-sandbox/tests/sandbox.rs`,
+  `landlock_hides_secrets_and_every_way_out_but_the_proxy`; the refusal on
+  an old kernel has only a unit test. Residual: names of hidden files can
+  be listed, and without seccomp (architectures other than x86_64, aarch64
+  and riscv64) UDP stays open, with a warning.
 
 ## SEC-16: The daemon follows agent-made symlinks and returns hidden files
 
@@ -798,6 +806,10 @@ Summary:
   Exfiltration to allowlisted hosts cannot be fully closed by a host
   allowlist; say so in `docs/sandbox.md`.
 - Wire change: no.
+- Status: fixed as proposed: a longer list, other agents' login folders,
+  and ports 80 and 443 unless an entry names another (IP addresses and
+  `localhost` keep every port). Exfiltration to an allowed host stays
+  possible, as `docs/sandbox.md` says.
 
 ## SEC-19: `.polyphignore` does not exist; hosted-mode mirrors are not redacted
 
@@ -816,6 +828,15 @@ Summary:
   mirrors, diffs and file tools; run the redactor over text files before
   mirroring (or refuse files that match a rule).
 - Wire change: no.
+- Status: fixed. The finding understated it: the file watcher and members'
+  fetches never checked git's ignore rules, so editing a gitignored `.env`
+  while hosting sent it to every member. One filter now covers the first
+  copy, the watcher, fetches and members' changes
+  (`crates/polyph-daemon/src/private.rs`, `mirror.rs`); a file holding a
+  key or token is left out whole. Test: `secrets_stay_on_the_host` in
+  `crates/polyph-testkit/tests/m4_hosted.rs`. The default list names SSH
+  key files (`id_rsa*` and so on), not `id_*`, which would hide source
+  files such as `id_map.rs`.
 
 ## SEC-20: Terminal redaction gaps
 
@@ -843,6 +864,12 @@ Summary:
   across batches and redact until `END`; strip ANSI sequences before
   matching. Add tests for each case.
 - Wire change: no.
+- Status: fixed. Output is redacted line by line across batches, a key block
+  stays hidden until its `END`, invalid UTF-8 no longer turns redaction
+  off, and escape sequences are ignored when matching (`StreamRedactor` in
+  `crates/polyph-core/src/redact.rs`). Residual: an unfinished line is sent
+  after a short wait so typing shows, so a secret typed slowly by hand can
+  still pass.
 
 ## SEC-21: Releases are not signed
 
@@ -877,6 +904,9 @@ Summary:
   restore them on error; wrap `install.sh` in `main() { ...; }; main "$@"`;
   warn when a base URL is not HTTPS.
 - Wire change: no.
+- Status: fixed for all three. The install scripts unpack inside the prefix
+  and move the old files back if a step fails; `install.sh` runs from its
+  last line. Tests: `crates/polyph-cli/tests/install.rs` runs both scripts.
 
 ## SEC-23: `forget` and `move_task` act on other people's notes and cards
 
@@ -891,6 +921,9 @@ Summary:
 - Fix: let agents delete only notes they wrote (or their member's), and
   move only cards assigned to them; route the rest through an approval.
 - Wire change: no.
+- Status: partly fixed. `forget` deletes only notes from the agent's own
+  member; people can delete any with `polyph memory remove`. `move_task` is
+  unchanged: it still moves any card without an assignee.
 
 ## SEC-24: MCP tool calls are bound to the calling agent (info)
 
@@ -933,6 +966,8 @@ Summary:
   it again as each fix lands. I own `docs/security.md` and will make these
   edits in a follow-up branch unless the lead prefers otherwise.
 - Wire change: no.
+- Status: partly fixed. The sandbox, Windows, `.polyphignore` and marker
+  lines are corrected. The rest wait for SEC-1, SEC-4 and SEC-8.
 
 ---
 

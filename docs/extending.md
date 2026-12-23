@@ -52,7 +52,7 @@ args = ["hook.sh"]                # knock, claim_revoked, doc_changed
 timeout_secs = 10                 # at most 60
 
 [permissions]
-hosts = ["api.example.com"]       # the only network the plugin may reach
+hosts = ["api.example.com"]       # the only network the plugin may reach (ports 80 and 443, or host:port)
 ```
 
 ```bash
