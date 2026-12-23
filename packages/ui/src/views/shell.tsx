@@ -105,7 +105,7 @@ function Warnings() {
   const app = useApp();
   const warnings = useS((s) => s.warnings);
   return (
-    <div role="status" className="max-h-40 shrink-0 overflow-y-auto">
+    <div role="status" className="max-h-[50dvh] shrink-0 overflow-y-auto">
       {warnings.map((w) => (
         <div
           key={JSON.stringify(w)}
