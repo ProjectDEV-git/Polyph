@@ -1,4 +1,5 @@
 import type { Transport } from "../src/api/client";
+import { Localizer } from "../src/i18n/localizer";
 import { Part, Store, partsFor } from "../src/store";
 
 class FakeApi implements Transport {
@@ -111,5 +112,27 @@ describe("Store", () => {
     });
     expect(s.state.notice?.text).toBe("Bo/codex needs approval");
     expect(seen).toEqual(["Bo/codex needs approval"]);
+  });
+
+  it("keeps each daemon warning until it is dismissed", () => {
+    const s = new Store(new FakeApi({}));
+    const git = {
+      type: "agent_warning",
+      key: "agent-warning-git-unprotected",
+      label: "Ann/claude",
+    };
+    s.handleEvent({ room, event: { ...git, sandbox: "landlock" } });
+    s.handleEvent({ room, event: { ...git, sandbox: "landlock" } });
+    const untrusted = { file: "/r/polyph.toml", dir: "/r", ignored: ["sandbox", "agents"] };
+    s.handleEvent({ room: null, event: { type: "project_untrusted", ...untrusted } });
+    const l = new Localizer("en");
+    const shown = () => s.state.warnings.map((w) => `${w.label} ${l.t(w.key, w.args)}`);
+    expect(shown()).toHaveLength(2);
+    expect(shown()[0]).toMatch(/^Ann\/claude Warning: the landlock sandbox does not protect/);
+    expect(shown()[1]).toContain(
+      "/r/polyph.toml is not trusted on this device, so its sandbox, agents",
+    );
+    s.dismissWarning(s.state.warnings[0]!);
+    expect(s.state.warnings.map((w) => w.key)).toEqual(["project-untrusted-hint"]);
   });
 });

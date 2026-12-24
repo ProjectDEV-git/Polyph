@@ -22,8 +22,10 @@ async fn available_mechanisms_block_escapes() {
         for c in &r.checks {
             // Low integrity level isolates files, not the network: on Windows
             // only the proxy variables steer traffic (see docs/sandbox.md).
-            if r.mechanism == Mechanism::WindowsJob && c.key == "sandbox-check-direct-network" {
-                eprintln!("Windows: direct network access is not blocked; see docs/sandbox.md");
+            // It does not limit reads either.
+            let open = ["sandbox-check-direct-network", "sandbox-check-udp", "sandbox-check-read-hidden"];
+            if r.mechanism == Mechanism::WindowsJob && open.contains(&c.key.as_str()) {
+                eprintln!("Windows: {} is not enforced; see docs/sandbox.md", c.key);
                 continue;
             }
             assert!(c.passed, "{:?}: {} failed", r.mechanism, c.key);
@@ -750,6 +752,46 @@ async fn landlock_cuts_the_agent_off_from_host_ipc() {
     assert_no_inherited_fd(&said);
 }
 
+/// SEC-15 and SEC-18: under Landlock, hidden folders and files cannot be read
+/// (directly, through a link, or in a folder made after the start), what is
+/// beside them can, and the only way out is TCP to the proxy.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn landlock_hides_secrets_and_every_way_out_but_the_proxy() {
+    let helper = vec![env!("CARGO_BIN_EXE_polyph-sandbox-exec").to_string()];
+    let ll = polyph_sandbox::detect(&helper).into_iter().find(|a| a.mechanism == Mechanism::Landlock);
+    if !ll.as_ref().is_some_and(|a| a.available) {
+        eprintln!("skipped: {}", ll.map(|a| a.detail).unwrap_or_else(|| "no Landlock".into()));
+        return;
+    }
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = t.path().canonicalize().unwrap();
+    let repo = repo(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".ssh/keys")).unwrap();
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    for (f, text) in [(".ssh/keys/id", "key"), (".netrc", "login"), ("notes/a", "open-a"), (".profile", "open-b")] {
+        std::fs::write(home.join(f), text).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join(".ssh"), home.join("link")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = listener.local_addr().unwrap();
+    let hidden = vec![home.join(".ssh"), home.join(".netrc")];
+    let script = format!(
+        "cd '{home}'; for f in .ssh/keys/id link/keys/id .netrc notes/a .profile; do cat $f >/dev/null 2>&1; \
+         echo \"$f=$?\"; done; ls -a; '{h}' probe fastopen {outside}; echo fastopen=$?; \
+         '{h}' probe connect {outside}; echo connect=$?; '{h}' probe proxy unlisted.invalid:443; echo proxy=$?; \
+         cat /etc/passwd >/dev/null && git --version && echo works",
+        home = home.display(),
+        h = helper[0],
+    );
+    let said = run_with(Mechanism::Landlock, helper, &base, &repo, None, hidden, &[], &script).await;
+    for want in ["\n.ssh/keys/id=1", "\nlink/keys/id=1", "\n.netrc=1", "\nnotes/a=0", "\n.profile=0", "\nworks"] {
+        assert!(format!("\n{said}").contains(want), "{want:?}: {said}");
+    }
+    assert!(said.contains("fastopen=3") && said.contains("connect=3"), "{said}");
+}
+
 /// SEC-14 under Seatbelt: `open` and `osascript` do not run (nor a copy of
 /// `open`, which LaunchServices would serve outside the profile), a Unix
 /// socket outside is refused and the variables are gone; the agent still
@@ -795,4 +837,39 @@ async fn seatbelt_cuts_the_agent_off_from_host_ipc() {
     }
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(!escaped.exists(), "a script ran outside the sandbox through LaunchServices: {said}");
+}
+
+/// People keep `~/.ssh` or `~/.netrc` as links into a dotfiles folder: what
+/// they lead to is hidden too, under both names.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_hidden_link_leads_to_is_hidden_too() {
+    let helper = vec![env!("CARGO_BIN_EXE_polyph-sandbox-exec").to_string()];
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = t.path().canonicalize().unwrap();
+    let repo = repo(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join("dotfiles/ssh")).unwrap();
+    for f in ["dotfiles/ssh/id", "dotfiles/netrc", "dotfiles/open"] {
+        std::fs::write(home.join(f), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("dotfiles/ssh"), home.join(".ssh")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/netrc", home.join(".netrc")).unwrap();
+    // A history turned off this way must not take /dev/null with it.
+    std::os::unix::fs::symlink("/dev/null", home.join(".bash_history")).unwrap();
+    let script = format!(
+        "cd '{}'; for f in .ssh/id dotfiles/ssh/id .netrc dotfiles/netrc dotfiles/open; do \
+         test -n \"$(cat $f 2>/dev/null)\"; echo \"$f=$?\"; done; \
+         cat /dev/null && echo x >/dev/null && echo null works",
+        home.display()
+    );
+    for a in polyph_sandbox::detect(&helper) {
+        if !a.available || !matches!(a.mechanism, Mechanism::Bubblewrap | Mechanism::Landlock | Mechanism::Seatbelt) {
+            continue;
+        }
+        let hidden = vec![home.join(".ssh"), home.join(".netrc"), home.join(".bash_history")];
+        let said = run_with(a.mechanism, helper.clone(), &base, &repo, None, hidden, &[], &script).await;
+        let want = ".ssh/id=1\ndotfiles/ssh/id=1\n.netrc=1\ndotfiles/netrc=1\ndotfiles/open=0\nnull works";
+        assert!(said.contains(want), "{:?}: {said}", a.mechanism);
+    }
 }

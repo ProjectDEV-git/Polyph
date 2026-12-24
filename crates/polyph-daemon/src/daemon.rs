@@ -629,6 +629,8 @@ impl Daemon {
                     relay: Option<String>,
                     #[serde(default)]
                     lan: bool,
+                    /// Port for the LAN relay (default: the `lan_port` setting).
+                    lan_port: Option<u16>,
                     #[serde(default)]
                     bridge: bool,
                 }
@@ -659,8 +661,9 @@ impl Daemon {
                 }
                 let internet = RelayAddr::parse(&p.relay.unwrap_or_else(|| self.shared.config.lock().relay.clone()));
                 let (relay, lan) = if p.lan {
-                    let lan =
-                        crate::lan::start(p.name.trim(), self.shared.opts.lan_bind, self.shared.opts.mdns).await?;
+                    let port = p.lan_port.unwrap_or_else(|| self.shared.config.lock().lan_port);
+                    let bind = std::net::SocketAddr::new(self.shared.opts.lan_bind, port);
+                    let lan = crate::lan::start(p.name.trim(), bind, self.shared.opts.mdns).await?;
                     (lan.addr.clone(), Some(lan))
                 } else {
                     (internet.clone(), None)
@@ -1576,7 +1579,47 @@ impl Daemon {
                 let rt = self.find(&p.room).await?;
                 let mut c = rt.ctx.lock().await;
                 let all = polyph_core::memory::notes(c.core.doc(&DocName::Memory));
-                ok(polyph_core::memory::notes_for(&all, &p.path))
+                let names = member_names(&c.core);
+                let list: Vec<Value> = polyph_core::memory::notes_for(&all, &p.path)
+                    .iter()
+                    .map(|n| {
+                        // Who wrote it, as people see them: the agent, or the person.
+                        let by = n.agent.clone().or_else(|| names.get(&n.author).cloned());
+                        let mut v = json!(n);
+                        v["by"] = json!(by.unwrap_or_else(|| n.author.chars().take(8).collect()));
+                        v
+                    })
+                    .collect();
+                ok(list)
+            }
+            "memory.add" => {
+                #[derive(Deserialize)]
+                struct P {
+                    room: String,
+                    /// The working copy `path` is in.
+                    dir: std::path::PathBuf,
+                    #[serde(flatten)]
+                    note: crate::coord::NewNote,
+                }
+                let p: P = param(&params)?;
+                let rt = self.find(&p.room).await?;
+                let me = self.shared.member_id()?;
+                let (id, at) = crate::coord::add_note(&rt, &self.shared, &p.dir, p.note, me, None)
+                    .await
+                    .map_err(ApiError::BadRequest)?;
+                ok(json!({ "id": id, "at": at }))
+            }
+            "memory.remove" => {
+                #[derive(Deserialize)]
+                struct P {
+                    room: String,
+                    id: String,
+                }
+                let p: P = param(&params)?;
+                let rt = self.find(&p.room).await?;
+                let id =
+                    crate::coord::remove_note(&rt, &self.shared, &p.id, None).await.map_err(ApiError::BadRequest)?;
+                ok(json!({ "id": id }))
             }
             "inbox.send" => {
                 // A person writes to an agent. The agent reads it at its next turn.

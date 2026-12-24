@@ -8,6 +8,7 @@ app-view-merges = マージ
 app-view-terminals = ターミナル
 app-view-whiteboards = ホワイトボード
 app-view-settings = 設定
+app-dismiss = 閉じる
 app-switch-room = ルームを切り替え
 app-host-or-join = ルームを作成または参加
 app-people = メンバー

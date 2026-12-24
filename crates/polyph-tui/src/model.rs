@@ -126,6 +126,8 @@ pub struct App {
     pub flash: HashMap<String, Instant>,
     /// A one-line message (an error, a confirmation) and when it was set.
     pub message: Option<(String, Instant)>,
+    /// Warnings the person has not dismissed yet (Esc), oldest first.
+    pub warnings: Vec<String>,
     pub quit: bool,
     /// The thread open in the Chat view (None: the room's main chat).
     pub open_thread: Option<String>,
@@ -178,6 +180,7 @@ impl App {
             tick: 0,
             flash: HashMap::new(),
             message: None,
+            warnings: vec![],
             quit: false,
             open_thread: None,
             show_threads: false,
@@ -191,6 +194,14 @@ impl App {
 
     pub fn say(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), Instant::now()));
+    }
+
+    /// Shows a warning until the person dismisses it. The daemon repeats some
+    /// (every agent start in an untrusted project), so one is shown once.
+    pub fn warn(&mut self, text: String) {
+        if !self.warnings.contains(&text) {
+            self.warnings.push(text);
+        }
     }
 
     pub fn me(&self) -> Option<&Value> {
@@ -297,6 +308,20 @@ impl App {
                 let t = e["notification"]["text"].as_str().unwrap_or_default().to_string();
                 self.say(t);
             }
+            "agent_warning" => {
+                let text = crate::ui::t_args(&self.l, s(e, "key"), e);
+                self.warn(match s(e, "label") {
+                    "" => text,
+                    label => format!("{label}: {text}"),
+                });
+            }
+            "project_untrusted" => {
+                let ignored: Vec<&str> =
+                    e["ignored"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let args = json!({ "file": e["file"], "dir": e["dir"], "ignored": ignored.join(", ") });
+                self.warn(crate::ui::t_args(&self.l, "project-untrusted-hint", &args));
+            }
+            "mirror_withheld" => self.say(crate::ui::t_args(&self.l, "file-withheld", e)),
             _ => {}
         }
     }
@@ -432,5 +457,45 @@ impl App {
             return true;
         }
         flashing || self.agents.iter().any(|a| matches!(s(a, "state"), "running" | "starting"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{Depth, Mode};
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    fn screen(app: &App) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        buf.content().chunks(100).map(|r| r.iter().map(|c| c.symbol()).collect::<String>() + "\n").collect()
+    }
+
+    #[test]
+    fn a_warning_stays_until_it_is_dismissed() {
+        let mut app = App::new(Localizer::new("en"), Theme::new(Depth::None, Mode::Dark));
+        let git = json!({ "event": { "type": "agent_warning", "key": "agent-warning-git-unprotected",
+            "label": "Ann/claude", "sandbox": "landlock" } });
+        app.apply_event(&git);
+        app.apply_event(&git);
+        app.apply_event(&json!({ "event": { "type": "project_untrusted", "file": "/r/polyph.toml", "dir": "/r",
+            "ignored": ["sandbox", "agents"], "message": "" } }));
+        assert_eq!(app.warnings.len(), 2, "{:?}", app.warnings);
+
+        // A confirmation does not replace it, and long text is wrapped, not cut.
+        app.say("Agent started.");
+        let text = screen(&app);
+        assert!(text.contains("Ann/claude: Warning: the landlock sandbox"), "{text}");
+        assert!(text.contains("use bubblewrap."), "{text}");
+        assert!(text.contains("Agent started."), "{text}");
+
+        crate::keys::on_key(&mut app, KeyEvent::from(KeyCode::Esc));
+        let text = screen(&app);
+        assert!(text.contains("/r/polyph.toml is not trusted on this device, so its sandbox, agents"), "{text}");
+        crate::keys::on_key(&mut app, KeyEvent::from(KeyCode::Esc));
+        assert!(app.warnings.is_empty());
+        assert!(!screen(&app).contains("not trusted"));
     }
 }

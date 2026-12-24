@@ -309,10 +309,15 @@ async fn pump(
     rt: Arc<RoomRuntime>,
     shared: Arc<Shared>,
     agent: AgentRef,
+    worktree: PathBuf,
+    private: crate::private::Private,
 ) {
     while let Some(o) = rx.recv().await {
         match o {
-            Output::Event(kind) => publish(&rt, &shared, &agent, kind).await,
+            Output::Event(mut kind) => {
+                private.redact_event(&worktree, &mut kind);
+                publish(&rt, &shared, &agent, kind).await
+            }
             Output::Barrier(tx) => {
                 let _ = tx.send(());
             }
@@ -496,6 +501,21 @@ fn find_def(defs: &[AgentDef], kind: &str) -> Result<AgentDef, ApiError> {
     })
 }
 
+/// What a sandboxed program must not read: the usual secret locations and the
+/// folders where the built-in agents keep their logins and history, except
+/// `own`, the ones the program itself uses (SEC-18).
+pub fn hidden_paths(shared: &Shared, own: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v = Policy::default_hidden(&shared.paths.home);
+    let logins = registry::all(&BTreeMap::new()).into_iter().flat_map(|d| d.config.writable);
+    v.extend(
+        logins
+            .map(|w| registry::expand(&w))
+            .filter(|w| !w.components().any(|c| c.as_os_str() == ".cache"))
+            .filter(|w| !own.iter().any(|o| o.starts_with(w) || w.starts_with(o))),
+    );
+    v
+}
+
 pub fn mechanism(shared: &Shared, project: &ProjectConfig) -> Result<Mechanism, ApiError> {
     if let Some(m) = shared.opts.sandbox {
         return Ok(m);
@@ -625,11 +645,12 @@ pub async fn start(shared: Arc<Shared>, agents: &Agents, rt: Arc<RoomRuntime>, p
     {
         crate::folders::mark_git_exposed(&shared.paths.home, r.root())?;
     }
+    let hidden = hidden_paths(&shared, &writable);
     let policy = Policy {
         worktree: worktree.clone(),
         writable,
         tmp: Some(tmp.join("tmp")),
-        hidden: Policy::default_hidden(&shared.paths.home),
+        hidden,
         read_only: git.read_only,
         git_writable: if enforced { git.writable } else { vec![] },
         proxy_tcp: Some(proxy.tcp),
@@ -674,7 +695,10 @@ pub async fn start(shared: Arc<Shared>, agents: &Agents, rt: Arc<RoomRuntime>, p
         mcp.extend(crate::plugins::mcp_servers(&shared, &tmp.join("tmp")));
     }
     let (tx, rx) = mpsc::channel(1024);
-    let pump_task = tokio::spawn(pump(rx, once.clone(), rt.clone(), shared.clone(), agent.clone()));
+    // Read before the agent runs, which can edit the file.
+    let private = crate::private::Private::load(&worktree);
+    let pump_task =
+        tokio::spawn(pump(rx, once.clone(), rt.clone(), shared.clone(), agent.clone(), worktree.clone(), private));
     let (wake_tx, wake_rx) = mpsc::unbounded_channel();
     let waker_task = tokio::spawn(wake_loop(wake_rx, once.clone(), rt.clone(), shared.clone()));
     let proc = match AgentProcess::start(&wrapped, worktree.clone(), mcp, tx, wrap).await {
@@ -869,6 +893,26 @@ pub async fn prompt(shared: &Shared, rt: &RoomRuntime, h: &AgentHandle, text: &s
     run_turn(shared, rt, h, Some(text)).await
 }
 
+/// Built-in model router: the model for the turn about to start. As budgets
+/// tighten the agent steps down a tier; once they are raised or start over it
+/// steps back up. An agent the router never switched keeps its own model
+/// while budgets allow.
+async fn route(rt: &RoomRuntime, h: &AgentHandle, member: &str) {
+    let current = h.model.lock().clone();
+    // Read now: another turn may have finished while this one waited.
+    let (l, budgets) = ledger(rt, &h.project.prices).await;
+    let pressure = router::Pressure::of(budgets.iter().filter(|b| b.applies_to(member)).map(|b| b.state(&l)));
+    if pressure == router::Pressure::Ok && current.is_none() {
+        return;
+    }
+    if let Some(m) = router::select(&h.project.router, &h.agent.kind, &h.role, pressure)
+        && current.as_deref() != Some(m.as_str())
+        && h.proc.set_model(&m).await
+    {
+        *h.model.lock() = Some(m);
+    }
+}
+
 /// One turn: a person's prompt (`Some`), or a wake for new messages (`None`).
 /// Unread messages and Polyph notices are added to the prompt either way.
 async fn run_turn(shared: &Shared, rt: &RoomRuntime, h: &AgentHandle, text: Option<&str>) -> ApiResult {
@@ -901,6 +945,7 @@ async fn run_turn(shared: &Shared, rt: &RoomRuntime, h: &AgentHandle, text: Opti
         // Woken, but a turn in between already delivered the messages.
         (None, None) => return Ok(json!({ "stop_reason": null })),
     };
+    route(rt, h, &member).await;
     // A person's prompt starts a fresh exchange; a wake continues the chain.
     h.trigger_hops.store(if woken { hops } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     let text = text.as_str();
@@ -968,16 +1013,6 @@ async fn run_turn(shared: &Shared, rt: &RoomRuntime, h: &AgentHandle, text: Opti
                 "budget_warning",
                 json!({ "budget": b, "percent": percent }),
             ));
-        }
-    }
-    // Built-in model router: as budgets tighten, step the agent down a tier.
-    let pressure = router::Pressure::of(budgets.iter().filter(|b| b.applies_to(&member)).map(|b| b.state(&l)));
-    if pressure > router::Pressure::Ok
-        && let Some(m) = router::select(&h.project.router, &h.agent.kind, &h.role, pressure)
-    {
-        let stale = h.model.lock().as_deref() != Some(m.as_str());
-        if stale && h.proc.set_model(&m).await {
-            *h.model.lock() = Some(m);
         }
     }
     set_state(h, rt, shared, AgentState::Idle, None).await;

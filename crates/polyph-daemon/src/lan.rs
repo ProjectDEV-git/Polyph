@@ -52,13 +52,17 @@ pub fn lan_ip() -> Option<IpAddr> {
     if_addrs::get_if_addrs().ok()?.into_iter().filter(|i| !i.is_loopback()).map(|i| i.ip()).find(|ip| ip.is_ipv4())
 }
 
-/// Starts the embedded relay. `bind_ip` is normally 0.0.0.0; tests use 127.0.0.1.
-pub async fn start(room_name: &str, bind_ip: IpAddr, advertise: bool) -> anyhow::Result<LanRoom> {
+/// Starts the embedded relay. `bind` is normally 0.0.0.0 (tests use 127.0.0.1)
+/// and port 0, which takes any free port.
+pub async fn start(room_name: &str, bind: SocketAddr, advertise: bool) -> anyhow::Result<LanRoom> {
+    let bind_ip = bind.ip();
     let host_ip = if bind_ip.is_unspecified() { lan_ip().unwrap_or(IpAddr::from([127, 0, 0, 1])) } else { bind_ip };
     let ss = polyph_relay::tls::self_signed(&[host_ip.to_string(), "polyph.local".into()])?;
     let mut cfg = RelayConfig::ephemeral();
-    cfg.bind = SocketAddr::new(bind_ip, 0);
-    let relay = polyph_relay::serve(cfg, ServeOptions { tls: Some(ss.config.clone()), ..Default::default() }).await?;
+    cfg.bind = bind;
+    let relay = polyph_relay::serve(cfg, ServeOptions { tls: Some(ss.config.clone()), ..Default::default() })
+        .await
+        .map_err(|e| port_error(e, bind.port()))?;
     let port = relay.addr.port();
     let addr = RelayAddr { url: format!("wss://{host_ip}:{port}/ws"), pin: Some(ss.fingerprint) };
     let mdns = if advertise {
@@ -74,6 +78,21 @@ pub async fn start(room_name: &str, bind_ip: IpAddr, advertise: bool) -> anyhow:
     };
     info!(url = %addr.url, "LAN relay started");
     Ok(LanRoom { relay, addr, fingerprint: ss.fingerprint, mdns, bridge: None })
+}
+
+/// Says what to do about a chosen port that cannot be used.
+fn port_error(e: anyhow::Error, port: u16) -> anyhow::Error {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    let kind = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).map(|io| io.kind());
+    match kind {
+        Some(AddrInUse) if port != 0 => anyhow::anyhow!(
+            "port {port} is already in use on this computer; choose another with --lan-port, or 0 for any free port"
+        ),
+        Some(PermissionDenied) if port != 0 => {
+            anyhow::anyhow!("not allowed to use port {port}; choose one above 1023 with --lan-port")
+        }
+        _ => e,
+    }
 }
 
 fn advertise_room(name: &str, ip: IpAddr, port: u16) -> anyhow::Result<ServiceDaemon> {
@@ -202,5 +221,24 @@ impl Seen {
             self.set.remove(&old);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_chosen_port_is_used_or_the_error_names_it() {
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bind = taken.local_addr().unwrap();
+        let e = start("r", bind, false).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("port {} is already in use", bind.port())), "{e}");
+        drop(taken);
+        let lan = start("r", bind, false).await.unwrap();
+        assert_eq!(lan.addr.url, format!("wss://{bind}/ws"));
+        // Without a choice, any free port does.
+        let any = start("r", SocketAddr::new(bind.ip(), 0), false).await.unwrap();
+        assert_ne!(any.relay.addr.port(), bind.port());
     }
 }

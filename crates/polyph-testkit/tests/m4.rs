@@ -242,7 +242,8 @@ async fn memory_notes_are_shared_and_follow_their_line() {
     let bo = worktree(
         json!({ "turns": [
             [ { "mcp": { "tool": "recall", "args": { "path": "src/lib.rs" } } } ],
-            [ { "mcp": { "tool": "forget", "args": { "id": "$MSG" } } }, { "mcp": { "tool": "recall", "args": {} } } ]
+            [ { "mcp": { "tool": "forget", "args": { "id": "$MSG" } } }, { "mcp": { "tool": "recall", "args": {} } } ],
+            [ { "mcp": { "tool": "forget", "args": { "id": "$MSG" } } } ]
         ] }),
         &format!("// billing\n\n{lib}"),
     );
@@ -269,9 +270,29 @@ async fn memory_notes_are_shared_and_follow_their_line() {
 
     prompt(&h, b, &bid, &format!("forget [{}]", &note_id[..8])).await;
     let bm = messages(&h, b, &rid, &bid).await;
-    assert!(find(&bm, "mcp forget").starts_with("mcp forget: Deleted note"), "{bm:?}");
+    // Bo's agent cannot delete what Ann's agent wrote (SEC-23)...
+    assert!(find(&bm, "mcp forget").contains("belongs to someone else"), "{bm:?}");
     let all = bm.iter().rev().find(|m| m.starts_with("mcp recall")).unwrap();
-    assert!(!all.contains("idempotent") && all.contains("no panics"), "{all}");
+    assert!(all.contains("idempotent") && all.contains("no panics"), "{all}");
+
+    // ...but Bo can, and Bo's own note is Bo's agent's to delete.
+    let r = h.nodes[b].call("memory.remove", json!({ "room": rid, "id": &note_id[..8] })).await.unwrap();
+    assert_eq!(r["id"], json!(note_id));
+    let add = |path: &str, line: Option<u32>, note: &str| json!({ "room": rid, "dir": bo.path(), "path": path, "line": line, "note": note });
+    let mine = h.nodes[b].call("memory.add", add("src/lib.rs", Some(4), "ask Ann first")).await.unwrap();
+    assert_eq!(mine["at"], "src/lib.rs:4");
+    let list = h.nodes[b].call("memory.list", json!({ "room": rid })).await.unwrap();
+    let texts: Vec<(&str, &str)> =
+        list.as_array().unwrap().iter().map(|n| (n["by"].as_str().unwrap(), n["text"].as_str().unwrap())).collect();
+    assert_eq!(texts, vec![("Ann/fake", "no panics in library code"), ("Bo", "ask Ann first")]);
+    for (path, line) in [("src/lib.rs", Some(99)), ("../outside.rs", None), ("src/none.rs", Some(1))] {
+        assert!(h.nodes[b].call("memory.add", add(path, line, "x")).await.is_err(), "{path}:{line:?}");
+    }
+    let id = mine["id"].as_str().unwrap();
+    prompt(&h, b, &bid, &format!("forget [{id}]")).await;
+    let bm = messages(&h, b, &rid, &bid).await;
+    let last = bm.iter().rev().find(|m| m.starts_with("mcp forget")).unwrap();
+    assert!(last.starts_with("mcp forget: Deleted note"), "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

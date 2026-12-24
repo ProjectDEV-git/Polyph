@@ -114,12 +114,9 @@ pub fn status(p: &mut Phone, theme: Theme, now: i64) -> StatusSnapshot {
         let mut task = None;
         let mut model = None;
         for e in log {
-            match &e.kind {
-                AgentEventKind::Started { task: t, model: m, .. } => {
-                    task = t.map(|t| t.to_hex());
-                    model = m.clone();
-                }
-                _ => {}
+            if let AgentEventKind::Started { task: t, model: m, .. } = &e.kind {
+                task = t.map(|t| t.to_hex());
+                model = m.clone();
             }
         }
         let state = agent_state(log).unwrap_or(AgentState::Starting);

@@ -261,6 +261,9 @@ fn normal_key(app: &mut App, k: KeyEvent, room: &str) -> Vec<Action> {
     match k.code {
         KeyCode::Char('q') => app.quit = true,
         KeyCode::Char('?') => app.help = !app.help,
+        KeyCode::Esc if !app.help && !app.warnings.is_empty() => {
+            app.warnings.remove(0);
+        }
         KeyCode::Esc => {
             app.help = false;
             app.replay = None;

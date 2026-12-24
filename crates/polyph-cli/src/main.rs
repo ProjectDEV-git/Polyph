@@ -72,6 +72,9 @@ enum Cmd {
         /// Host on the local network with no internet needed.
         #[arg(long)]
         lan: bool,
+        /// Port for `--lan` (default: the `lan_port` setting, else any free port).
+        #[arg(long, requires = "lan", value_name = "PORT")]
+        lan_port: Option<u16>,
         /// Let anyone with the code join without approval.
         #[arg(long)]
         no_approval: bool,
@@ -316,7 +319,10 @@ enum Cmd {
         #[arg(long)]
         room: Option<String>,
     },
+    #[command(args_conflicts_with_subcommands = true)]
     Memory {
+        #[command(subcommand)]
+        cmd: Option<work::MemoryCmd>,
         /// A file or directory (default: every note).
         path: Option<String>,
         #[arg(long)]
@@ -949,12 +955,12 @@ async fn with_api(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<()> {
             }
         }
         Cmd::Room { cmd } => room_cmd(ctx, &mut api, cmd).await?,
-        Cmd::Host { quick, lan, no_approval, name, bridge, mode } => {
+        Cmd::Host { quick, lan, lan_port, no_approval, name, bridge, mode } => {
             if mode != "distributed" && mode != "hosted" {
                 anyhow::bail!(tr!(l, "host-bad-mode", mode = mode.as_str()));
             }
             let name = name.unwrap_or_default();
-            let room = call(&mut api, "room.create", json!({ "name": name, "quick": quick || name.is_empty(), "require_approval": !no_approval, "lan": lan, "bridge": bridge })).await?;
+            let room = call(&mut api, "room.create", json!({ "name": name, "quick": quick || name.is_empty(), "require_approval": !no_approval, "lan": lan, "lan_port": lan_port, "bridge": bridge })).await?;
             let rid = room["id"].as_str().unwrap_or_default().to_string();
             let shared = if mode == "hosted" {
                 let dir = std::env::current_dir()?;
@@ -979,6 +985,9 @@ async fn with_api(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<()> {
                     dir = s["root"].as_str().unwrap_or_default(),
                     files = s["files"].as_u64().unwrap_or(0)
                 ));
+                for path in s["withheld"].as_object().into_iter().flat_map(|w| w.keys()) {
+                    ctx.out(tr!(l, "file-withheld", path = path.as_str()));
+                }
             }
             if ctx.json {
                 ctx.print_json(&json!({ "room": room, "invite": inv, "hosted": shared }));
@@ -1491,7 +1500,7 @@ async fn with_api(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Plan { cmd } => work::plan(ctx, &mut api, cmd).await?,
         Cmd::Task { cmd } => work::task(ctx, &mut api, cmd).await?,
         Cmd::Merge { room } => work::merge(ctx, &mut api, room).await?,
-        Cmd::Memory { path, room } => work::memory(ctx, &mut api, path, room).await?,
+        Cmd::Memory { cmd, path, room } => work::memory(ctx, &mut api, cmd, path, room).await?,
         Cmd::Github { cmd } => work::github(ctx, &mut api, cmd).await?,
         Cmd::Linear { cmd } => work::linear(ctx, &mut api, cmd).await?,
         Cmd::Login { email, github, server } => account::login(ctx, &mut api, email, github, server).await?,

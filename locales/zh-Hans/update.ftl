@@ -5,6 +5,7 @@ update-not-archive = 这个 polyph（{ $path }）不是用安装脚本安装的�
 update-no-release = 在 github.com/{ $repo } 上找不到发布版本。
 update-no-build = 此版本没有适用于此系统（{ $target }）的构建。
 update-unreachable = 无法检查更新：{ $error }
+update-insecure = 警告：{ $base } 未加密，网络可以同时篡改文件和校验和。请使用 https:// 地址。
 update-available = polyph { $version } 已发布（当前为 { $current }）。运行 `polyph update` 进行安装。
 update-current = polyph { $version } 已是最新版本。
 update-downloading = 正在下载 { $file }

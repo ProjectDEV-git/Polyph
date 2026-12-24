@@ -677,6 +677,7 @@ async fn review(
 ) -> Result<(bool, String), ApiError> {
     let (r2, into, head) = (root.to_path_buf(), e.into.clone(), e.head.clone());
     let diff = blocking(move || Repo::open(&r2).and_then(|r| r.diff(&into, &head))).await?.map_err(git_err)?;
+    let diff = crate::private::Private::load(root).redact_diff(&diff);
     let mut diff = polyph_core::redact::redact(&diff).into_owned();
     if diff.len() > REVIEW_DIFF_MAX {
         let mut cut = REVIEW_DIFF_MAX;
@@ -810,7 +811,7 @@ async fn run_checks_in(shared: &Arc<Shared>, project: &ProjectConfig, wt: &Path)
         worktree: wt.to_path_buf(),
         writable: vec![],
         tmp: Some(tmp.clone()),
-        hidden: Policy::default_hidden(&shared.paths.home),
+        hidden: agents::hidden_paths(shared, &[]),
         read_only: git.read_only,
         git_writable: vec![],
         proxy_tcp: Some(proxy.tcp),

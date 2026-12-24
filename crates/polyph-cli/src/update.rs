@@ -166,36 +166,69 @@ fn unpack(archive: &Path, into: &Path) -> anyhow::Result<()> {
 /// into the install. Every step is a rename within the install's folder.
 fn swap_in(install: &Install, src: &Path) -> anyhow::Result<()> {
     let exe = std::env::consts::EXE_SUFFIX;
-    let bin = install.bin();
+    let mut steps = vec![];
     for b in ["polyph", "polyph-relay"] {
         let name = format!("{b}{exe}");
         let new = src.join("bin").join(&name);
         anyhow::ensure!(new.is_file(), "the release archive has no bin/{name}");
-        let dest = bin.join(&name);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
         }
-        // Windows cannot replace a running program, but it can rename it;
-        // the old file is removed by the next update.
-        #[cfg(windows)]
-        if dest.exists() {
-            let old = bin.join(format!("{name}.old"));
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&dest, &old)?;
+        steps.push((new, install.bin().join(&name)));
+    }
+    let web = src.join("share").join("polyph");
+    anyhow::ensure!(web.is_dir(), "the release archive has no share/polyph");
+    steps.push((web, install.share()));
+    swap_all(&steps)
+}
+
+/// Where the previous version of `dest` waits while a swap runs. Windows can
+/// rename a running program but not delete it: there it stays until the next
+/// update.
+fn aside(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    dest.with_file_name(name)
+}
+
+/// Renames each new path over its destination, or changes nothing: if a step
+/// fails, the previous files go back.
+fn swap_all(steps: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+    let remove = |p: &Path| if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+    // (new path, destination, whether a previous version was moved aside)
+    let mut touched: Vec<(&Path, &Path, bool)> = vec![];
+    let mut run = || -> std::io::Result<()> {
+        for (new, dest) in steps {
+            let old = aside(dest);
+            if old.exists() {
+                remove(&old)?;
+            }
+            let had = dest.exists();
+            if had {
+                std::fs::rename(dest, &old)?;
+            }
+            touched.push((new, dest, had));
+            std::fs::rename(new, dest)?;
         }
-        std::fs::rename(&new, &dest)?;
+        Ok(())
+    };
+    let Err(e) = run() else {
+        for (_, dest) in steps {
+            let _ = remove(&aside(dest));
+        }
+        return Ok(());
+    };
+    for (new, dest, had) in touched.into_iter().rev() {
+        if dest.exists() {
+            let _ = std::fs::rename(dest, new);
+        }
+        if had && let Err(back) = std::fs::rename(aside(dest), dest) {
+            anyhow::bail!("{e}; the previous version is in {}: {back}", aside(dest).display());
+        }
     }
-    let share = install.share();
-    let old = install.prefix.join("share").join("polyph.old");
-    let _ = std::fs::remove_dir_all(&old);
-    if share.exists() {
-        std::fs::rename(&share, &old)?;
-    }
-    std::fs::rename(src.join("share").join("polyph"), &share)?;
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    Err(e.into())
 }
 
 /// Removes what earlier updates could not (Windows keeps a running
@@ -205,6 +238,12 @@ fn tidy(install: &Install) {
         let _ = std::fs::remove_file(install.bin().join(format!("{b}{}.old", std::env::consts::EXE_SUFFIX)));
     }
     let _ = std::fs::remove_dir_all(install.prefix.join("share").join("polyph.old"));
+    // The install script's own folder, when it could not delete a running program.
+    for e in std::fs::read_dir(&install.prefix).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(".polyph-install") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// What a check found: the release and its archive for this system.
@@ -301,6 +340,9 @@ pub async fn run(ctx: &Ctx, check: bool, version: Option<String>, force: bool) -
     let install = Install::from_exe(&exe);
     if install.is_none() && !check {
         anyhow::bail!(tr!(l, "update-not-archive", path = exe.display().to_string()));
+    }
+    if let Some(base) = std::env::var("POLYPH_UPDATE_BASE").ok().filter(|b| b.starts_with("http://")) {
+        eprintln!("{}", tr!(l, "update-insecure", base = base));
     }
     let http = http()?;
     let found = match find(&http, &target, version.as_deref()).await {
@@ -595,5 +637,27 @@ dd44  polyph-0.2.0-aarch64-unknown-linux-gnu.tar.gz
         assert!(install.share().join("web/index.html").is_file());
         assert!(!install.share().join("web/old.html").exists(), "old web files are gone");
         assert!(!d.path().join("share/polyph.old").exists());
+    }
+
+    #[test]
+    fn a_swap_that_fails_part_way_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |p: &str| d.path().join(p);
+        std::fs::create_dir_all(at("share")).unwrap();
+        std::fs::write(at("polyph"), "old").unwrap();
+        std::fs::write(at("share/index.html"), "old").unwrap();
+        std::fs::write(at("new-polyph"), "new").unwrap();
+        std::fs::write(at("new-relay"), "new").unwrap();
+        // The last step has nothing to move in, after two that worked.
+        let e = swap_all(&[
+            (at("new-polyph"), at("polyph")),
+            (at("new-relay"), at("polyph-relay")),
+            (at("missing"), at("share")),
+        ]);
+        assert!(e.is_err());
+        assert_eq!(std::fs::read_to_string(at("polyph")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(at("share/index.html")).unwrap(), "old");
+        assert!(!at("polyph-relay").exists(), "it was not there before");
+        assert!(!at("polyph.old").exists() && !at("share.old").exists());
     }
 }

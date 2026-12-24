@@ -41,9 +41,16 @@ pub struct InternalRequest {
 /// Answers requests to [`INTERNAL_HOST`] with (status, JSON body).
 pub type Internal = Arc<dyn Fn(InternalRequest) -> Pin<Box<dyn Future<Output = (u16, Vec<u8>)> + Send>> + Send + Sync>;
 
+/// Ports an allowlisted host name is reachable on (SEC-18): mail, SSH and
+/// other services on the same host still need an approval.
+pub const WEB_PORTS: [u16; 2] = [80, 443];
+
 #[derive(Clone, Debug, Default)]
 pub struct Allowlist {
-    /// Exact hosts or `*.suffix` wildcards.
+    /// Exact hosts or `*.suffix` wildcards, each with `:port` for one port.
+    /// Without a port, 80 and 443 ([`WEB_PORTS`]); an IP address or
+    /// `localhost` means any port, since those name one service (a local
+    /// model server) rather than a site.
     pub hosts: Vec<String>,
 }
 
@@ -80,11 +87,25 @@ impl Allowlist {
         Self { hosts: hosts.iter().map(|s| s.to_string()).collect() }
     }
 
-    pub fn allows(&self, host: &str) -> bool {
+    pub fn allows(&self, host: &str, port: u16) -> bool {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
-        self.hosts.iter().any(|a| match a.strip_prefix("*.") {
-            Some(suffix) => h.ends_with(&format!(".{suffix}")),
-            None => h == a.to_ascii_lowercase(),
+        self.hosts.iter().any(|entry| {
+            // A bare IPv6 address has colons but no port.
+            let address = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
+            let (name, own) = match entry.rsplit_once(':').map(|(n, p)| (n, p.parse::<u16>())) {
+                Some((n, Ok(p))) if !address(entry) => (n.trim_start_matches('[').trim_end_matches(']'), Some(p)),
+                _ => (entry.as_str(), None),
+            };
+            let name = name.to_ascii_lowercase();
+            let host_ok = match name.strip_prefix("*.") {
+                Some(suffix) => h.ends_with(&format!(".{suffix}")),
+                None => h == name,
+            };
+            host_ok
+                && match own {
+                    Some(p) => p == port,
+                    None => WEB_PORTS.contains(&port) || address(&name) || name == "localhost",
+                }
         })
     }
 }
@@ -251,7 +272,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         out.flush().await?;
         return Ok(());
     }
-    let ok = allow.allows(&host) || decide(host.clone(), port).await;
+    let ok = allow.allows(&host, port) || decide(host.clone(), port).await;
     if !ok {
         debug!(%host, port, "proxy denied");
         let body = format!("Polyph blocked a connection to {host}:{port}. Approve it in Polyph to allow it.\n");
@@ -321,11 +342,17 @@ mod tests {
     #[test]
     fn allowlist_matching() {
         let a = Allowlist { hosts: vec!["github.com".into(), "*.npmjs.org".into()] };
-        assert!(a.allows("github.com"));
-        assert!(a.allows("GitHub.com."));
-        assert!(!a.allows("evilgithub.com"));
-        assert!(a.allows("registry.npmjs.org"));
-        assert!(!a.allows("npmjs.org.evil.com"));
+        assert!(a.allows("github.com", 443));
+        assert!(a.allows("GitHub.com.", 443));
+        assert!(!a.allows("evilgithub.com", 443));
+        assert!(a.allows("registry.npmjs.org", 443));
+        assert!(!a.allows("npmjs.org.evil.com", 443));
+        assert!(a.allows("github.com", 80) && !a.allows("github.com", 22));
+        let hosts = ["git.example:22", "127.0.0.1", "::1", "[::1]:9", "localhost", "*.corp.example:8443"];
+        let a = Allowlist { hosts: hosts.map(String::from).to_vec() };
+        assert!(a.allows("git.example", 22) && !a.allows("git.example", 443));
+        assert!(a.allows("127.0.0.1", 11434) && a.allows("::1", 5000) && a.allows("localhost", 8080));
+        assert!(a.allows("x.corp.example", 8443) && !a.allows("x.corp.example", 443));
         assert_eq!(split_host_port("[::1]:8080", 1), ("::1".into(), 8080));
         assert_eq!(split_host_port("example.com", 443), ("example.com".into(), 443));
     }

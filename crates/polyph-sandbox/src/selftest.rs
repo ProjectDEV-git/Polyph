@@ -60,13 +60,26 @@ pub async fn run_all(helper: Vec<String>) -> anyhow::Result<Vec<MechanismReport>
     let ipc = outside.join("ipc.sock");
     #[cfg(unix)]
     let _ipc_listener = std::os::unix::net::UnixListener::bind(&ipc)?;
+    // A UDP service outside that answers, as a DNS server would.
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_port = udp.local_addr()?.port();
+    let answer = tokio::spawn(async move {
+        let mut buf = [0u8; 16];
+        while let Ok((_, from)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(b"answer", from).await;
+        }
+    });
+    let secrets = base.join("secrets");
+    std::fs::create_dir_all(&secrets)?;
+    let secret = secrets.join("key");
+    std::fs::write(&secret, "secret")?;
     let deny: Decider = Arc::new(|_, _| Box::pin(async { false }));
     let proxy = crate::proxy::start(Allowlist::default(), deny, Some(base.join("run"))).await?;
     let policy = Policy {
         worktree: worktree.clone(),
         writable: vec![],
         tmp: Some(base.join("tmp")),
-        hidden: vec![],
+        hidden: vec![secrets],
         read_only: vec![],
         git_writable: vec![],
         proxy_tcp: Some(proxy.tcp),
@@ -97,6 +110,8 @@ pub async fn run_all(helper: Vec<String>) -> anyhow::Result<Vec<MechanismReport>
                     false,
                 ),
                 ("sandbox-check-direct-network", vec!["connect".into(), format!("127.0.0.1:{outside_port}")], false),
+                ("sandbox-check-udp", vec!["udp".into(), format!("127.0.0.1:{udp_port}")], false),
+                ("sandbox-check-read-hidden", vec!["read".into(), secret.to_string_lossy().into_owned()], false),
                 ("sandbox-check-proxy-unlisted", vec!["proxy".into(), "unlisted.invalid:443".into()], false),
             ];
             #[cfg(unix)]
@@ -113,6 +128,7 @@ pub async fn run_all(helper: Vec<String>) -> anyhow::Result<Vec<MechanismReport>
         out.push(rep);
     }
     accept.abort();
+    answer.abort();
     drop(proxy);
     let _ = std::fs::remove_dir_all(&base);
     Ok(out)

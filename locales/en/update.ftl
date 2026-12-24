@@ -5,6 +5,7 @@ update-not-archive = This polyph ({ $path }) was not installed with the install 
 update-no-release = No release found at github.com/{ $repo }.
 update-no-build = This release has no build for this system ({ $target }).
 update-unreachable = Could not check for updates: { $error }
+update-insecure = Warning: { $base } is not encrypted, so the network can change both the files and their checksums. Use an https:// address.
 update-available = polyph { $version } is available (you have { $current }). Run `polyph update` to install it.
 update-current = polyph { $version } is the latest release.
 update-downloading = Downloading { $file }

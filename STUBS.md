@@ -6,9 +6,7 @@ here should be described as done anywhere else.
 ## Not started (later milestones)
 
 CLI commands not implemented yet: `spectate-link *` (spectator links are
-not in the beta; see `docs/beta.md`). Memory notes cannot be added or
-removed from the CLI: the daemon has `memory.list` only, so `polyph memory`
-lists notes and agents write them.
+not in the beta; see `docs/beta.md`).
 
 ## Partial work in finished milestones
 
@@ -51,9 +49,9 @@ lists notes and agents write them.
   seccomp filter in Landlock mode and in bubblewrap's forwarding helper
   (SEC-14/KAO-106): it refuses every Unix socket but stream and seqpacket
   pairs (the agent's own included, since seccomp cannot filter by path),
-  `io_uring_setup`, and `TIOCSTI`/`TIOCLINUX` ioctls. It does nothing about
-  UDP, raw or netlink sockets, and Landlock mode still hides no paths
-  (SEC-15). Without seccomp (other architectures) Unix sockets stay
+  `io_uring_setup`, and `TIOCSTI`/`TIOCLINUX` ioctls. In Landlock mode it
+  also refuses UDP, raw and netlink sockets (SEC-15). Without seccomp
+  (other architectures) all of these stay
   reachable, with a warning in the helper's output, `polyph agents doctor`
   and `polyph sandbox test`. bubblewrap still isolates the network with a
   namespace and empties `/run`, `/var/run` and `/tmp`, but a Unix socket
@@ -93,9 +91,9 @@ lists notes and agents write them.
   its task's store has, so the person's `git fetch`, `git gc` and `git log
   --all` in that repository fail with "bad object" until the turn ends
   (the daemon also copies them in at start, and logs a warning on this
-  machine naming the branch when a copy fails). No client shows
-  `agent_warning` events yet (TUI, web feed, desktop); they are local to
-  the daemon and not sent to other members. `task-branches.json` is never pruned. The reflog check on the branch merged into proves nothing
+  machine naming the branch when a copy fails). `agent_warning` events are
+  local to the daemon and not sent to other members; a warning raised while
+  no client is open is only in the daemon's log. `task-branches.json` is never pruned. The reflog check on the branch merged into proves nothing
   for a branch inside a task folder. Tasks started before task branches
   moved to `polyph/<task id>/<name>` keep a branch the daemon did not
   record; it refuses to hand that branch to a new agent until the card's
@@ -426,7 +424,5 @@ lists notes and agents write them.
   `polyph` is a placeholder until an account exists.
 - **Linux arm64 desktop** has `.deb` and `.rpm` only (no AppImage); musl
   (Alpine) and Windows on ARM have no prebuilt binaries.
-- **LAN relay port** is chosen fresh each time; a fixed-port option would
-  make firewall rules simpler.
 - **The `.vsix` is 22.6 MB**, mostly Excalidraw's fonts, which the webview
   bundles twice (assets and excalidraw folders).

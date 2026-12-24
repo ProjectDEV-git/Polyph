@@ -206,7 +206,7 @@ their current line. Without `path`, every note in the room. Read notes before ed
     },
     ToolDef {
         name: FORGET,
-        description: "Delete a note that is wrong or no longer true, by its id.",
+        description: "Delete a note that you, or the person you work for, wrote and that is wrong or no longer true, by its id.",
         schema: || {
             json!({
                 "type": "object",

@@ -4,16 +4,17 @@
 //! - `forward --sock S --port P -- cmd...`: inside a private network
 //!   namespace, listen on 127.0.0.1:P and forward to the daemon's proxy at
 //!   Unix socket S, then run `cmd` and exit with its status.
-//! - `landlock --proxy-port P --write DIR... -- cmd...`: restrict this
-//!   process with Landlock (writes only to DIRs, TCP connects only to port
-//!   P, and, from Landlock ABI 6, no abstract Unix sockets or signals
+//! - `landlock --proxy-port P --write DIR... --hide PATH... -- cmd...`:
+//!   restrict this process with Landlock (writes only to DIRs, no reads of
+//!   PATHs, TCP connects only to port P, and, from Landlock ABI 6, no abstract Unix sockets or signals
 //!   outside the sandbox) and a seccomp filter (no Unix sockets but
-//!   connected pairs, see [`apply_seccomp`]), then run `cmd`; the
+//!   connected pairs, no network sockets but TCP, see [`apply_seccomp`]), then run `cmd`; the
 //!   restriction is inherited by everything it spawns.
 //! - `lowil --write DIR... -- cmd...` (Windows): label DIRs low integrity
 //!   and run `cmd` at low integrity level, so it can write only there.
-//! - `probe write PATH | connect HOST:PORT | proxy HOST:PORT | unix PATH |
-//!   socketpair [stream|seqpacket|dgram|raw] | landlock | seccomp`: self-test
+//! - `probe write PATH | read PATH | connect HOST:PORT | udp HOST:PORT | proxy HOST:PORT | unix PATH |
+//!   socketpair [stream|seqpacket|dgram|raw] | landlock | landlock-net |
+//!   seccomp`: self-test
 //!   probes; exit 0 when the action succeeded, 3 when blocked. `unix @NAME`
 //!   is an abstract socket.
 //!
@@ -175,7 +176,7 @@ fn forward(args: Vec<String>) -> i32 {
         }
     });
     detach_session();
-    if let Err(e) = apply_seccomp() {
+    if let Err(e) = apply_seccomp(false) {
         eprintln!("sandbox: {e}; refusing to run without the seccomp filter");
         return BLOCKED;
     }
@@ -188,11 +189,34 @@ fn forward(_args: Vec<String>) -> i32 {
     2
 }
 
+/// What to grant reads on so that everything but `hidden` is readable.
+/// Landlock can only allow, so a folder holding a hidden path is replaced by
+/// what is in it, level by level. Links are left out: what they point to is
+/// granted where it lies, unless it is hidden. Anything created later in such
+/// a folder itself (not deeper) cannot be read.
 #[cfg(target_os = "linux")]
-fn apply_landlock(writable: &[String], proxy_port: Option<u16>) -> Result<bool, String> {
+fn readable(dir: &std::path::Path, hidden: &[std::path::PathBuf], out: &mut Vec<std::path::PathBuf>) {
+    if hidden.iter().any(|h| dir.starts_with(h)) {
+        return;
+    }
+    if !hidden.iter().any(|h| h.starts_with(dir)) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_symlink()) {
+            readable(&e.path(), hidden, out);
+        }
+    }
+}
+
+/// Restricts this process with Landlock. With `proxy_port`, it is an error
+/// when the kernel cannot limit TCP (before Linux 6.7, SEC-15).
+#[cfg(target_os = "linux")]
+fn apply_landlock(writable: &[String], hidden: &[String], proxy_port: Option<u16>) -> Result<bool, String> {
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus, Scope,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetStatus, Scope,
     };
     let abi = ABI::V5;
     // Landlock ABI 6 (Linux 6.12): no connecting to abstract Unix sockets
@@ -203,15 +227,29 @@ fn apply_landlock(writable: &[String], proxy_port: Option<u16>) -> Result<bool, 
         .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
         .map_err(|e| e.to_string())?;
     if proxy_port.is_some() {
-        rs = rs.handle_access(AccessNet::ConnectTcp | AccessNet::BindTcp).map_err(|e| e.to_string())?;
+        rs = rs
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::ConnectTcp | AccessNet::BindTcp)
+            .map_err(|e| format!("this kernel cannot limit the network (Linux 6.7 or later is needed): {e}"))?
+            .set_compatibility(CompatLevel::BestEffort);
     }
     let mut created = rs.create().map_err(|e| e.to_string())?;
-    let ro = PathFd::new("/").map_err(|e| e.to_string())?;
-    created = created.add_rule(PathBeneath::new(ro, AccessFs::from_read(abi))).map_err(|e| e.to_string())?;
-    for w in writable.iter().map(String::as_str).chain(["/dev"]) {
-        if let Ok(fd) = PathFd::new(w) {
-            created = created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi))).map_err(|e| e.to_string())?;
-        }
+    let hidden: Vec<std::path::PathBuf> =
+        hidden.iter().filter_map(|h| std::path::Path::new(h).canonicalize().ok()).collect();
+    let mut read = vec![];
+    readable(std::path::Path::new("/"), &hidden, &mut read);
+    // Names stay listable everywhere, as in the folders split up above.
+    let root = PathFd::new("/").map_err(|e| e.to_string())?;
+    created = created.add_rule(PathBeneath::new(root, AccessFs::ReadDir)).map_err(|e| e.to_string())?;
+    let rules = read
+        .iter()
+        .map(|p| (p.as_path(), AccessFs::from_read(abi)))
+        .chain(writable.iter().map(String::as_str).chain(["/dev"]).map(|w| (w.as_ref(), AccessFs::from_all(abi))));
+    for (path, access) in rules {
+        // Gone meanwhile, or not ours to open: not granted.
+        let Ok(fd) = PathFd::new(path) else { continue };
+        let access = if path.is_dir() { access } else { access & AccessFs::from_file(abi) };
+        created = created.add_rule(PathBeneath::new(fd, access)).map_err(|e| e.to_string())?;
     }
     if let Some(p) = proxy_port {
         created = created.add_rule(NetPort::new(p, AccessNet::ConnectTcp)).map_err(|e| e.to_string())?;
@@ -228,10 +266,17 @@ fn apply_landlock(writable: &[String], proxy_port: Option<u16>) -> Result<bool, 
 /// with `EPERM`. Seccomp cannot read the address a socket connects to, so
 /// this refuses every Unix socket, not only those outside: connected stream
 /// and seqpacket pairs (`socketpair`, which pipes between processes use)
-/// still work. Other architectures' system calls (32-bit `int 0x80`) end the
+/// still work.
+///
+/// With `tcp_only`, for Landlock, which limits only TCP connections: sockets
+/// for any other network protocol (UDP, raw, MPTCP, vsock and so on) fail with
+/// `EACCES`, and so does sending data with `MSG_FASTOPEN`, which connects
+/// without `connect`. Netlink stays, which programs use to list interfaces.
+///
+/// Other architectures' system calls (32-bit `int 0x80`) end the
 /// process.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-pub fn apply_seccomp() -> Result<(), String> {
+pub fn apply_seccomp(tcp_only: bool) -> Result<(), String> {
     use std::collections::BTreeMap;
 
     use seccompiler::{
@@ -262,13 +307,35 @@ pub fn apply_seccomp() -> Result<(), String> {
         let f = SeccompFilter::new(map, SeccompAction::Allow, SeccompAction::Errno(errno as u32), arch).map_err(e)?;
         f.try_into().map_err(|x: seccompiler::BackendError| x.to_string())
     };
-    let sockets = build(
-        vec![
-            (libc::SYS_socket, vec![SeccompRule::new(vec![unix().map_err(e)?]).map_err(e)?]),
-            (libc::SYS_socketpair, pairs),
-        ],
-        libc::EACCES,
-    )?;
+    let mut socket = vec![SeccompRule::new(vec![unix().map_err(e)?]).map_err(e)?];
+    let mut calls = vec![];
+    if tcp_only {
+        let arg = |n: u8, op: SeccompCmpOp, v: i32| {
+            SeccompCondition::new(n, SeccompCmpArgLen::Dword, op, v as u64).map_err(e)
+        };
+        let ne = SeccompCmpOp::Ne;
+        // Neither IP nor netlink (Unix sockets have their own rule).
+        let families = [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK, libc::AF_UNIX];
+        let other = families.iter().map(|f| arg(0, ne.clone(), *f)).collect::<Result<Vec<_>, _>>()?;
+        socket.push(SeccompRule::new(other).map_err(e)?);
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            for ty in (0..=0xf).filter(|t| *t != libc::SOCK_STREAM) {
+                let kind = arg(1, SeccompCmpOp::MaskedEq(0xf), ty)?;
+                socket.push(SeccompRule::new(vec![arg(0, SeccompCmpOp::Eq, family)?, kind]).map_err(e)?);
+            }
+            // Streams that are not TCP: MPTCP, SCTP.
+            let stream =
+                vec![arg(0, SeccompCmpOp::Eq, family)?, arg(2, ne.clone(), 0)?, arg(2, ne.clone(), libc::IPPROTO_TCP)?];
+            socket.push(SeccompRule::new(stream).map_err(e)?);
+        }
+        let fast = libc::MSG_FASTOPEN;
+        for (nr, flags) in [(libc::SYS_sendto, 3), (libc::SYS_sendmsg, 2), (libc::SYS_sendmmsg, 3)] {
+            let rule = SeccompRule::new(vec![arg(flags, SeccompCmpOp::MaskedEq(fast as u64), fast)?]).map_err(e)?;
+            calls.push((nr, vec![rule]));
+        }
+    }
+    calls.extend([(libc::SYS_socket, socket), (libc::SYS_socketpair, pairs)]);
+    let sockets = build(calls, libc::EACCES)?;
     let uring = build(vec![(libc::SYS_io_uring_setup, vec![])], libc::ENOSYS)?;
     // TIOCSTI (0x5412) types into the controlling terminal; TIOCLINUX (0x541C)
     // can paste/select in the console. Deny only these requests.
@@ -292,27 +359,29 @@ pub fn apply_seccomp() -> Result<(), String> {
 }
 
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))))]
-pub fn apply_seccomp() -> Result<(), String> {
+pub fn apply_seccomp(_tcp_only: bool) -> Result<(), String> {
     Err("no seccomp filter for this platform".into())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_landlock(_writable: &[String], _proxy_port: Option<u16>) -> Result<bool, String> {
+fn apply_landlock(_writable: &[String], _hidden: &[String], _proxy_port: Option<u16>) -> Result<bool, String> {
     Err("Landlock exists only on Linux".into())
 }
 
 fn landlock(args: Vec<String>) -> i32 {
     let (flags, cmd) = split_cmd(&args);
-    let writable: Vec<String> = flags.windows(2).filter(|w| w[0] == "--write").map(|w| w[1].clone()).collect();
+    let all = |name: &str| -> Vec<String> {
+        flags.as_chunks::<2>().0.iter().filter(|w| w[0] == name).map(|w| w[1].clone()).collect()
+    };
     let port = opt(&flags, "--proxy-port").and_then(|p| p.parse().ok());
     close_inherited_fds();
     detach_session();
-    match apply_landlock(&writable, port) {
+    match apply_landlock(&all("--write"), &all("--hide"), port) {
         Ok(true) => {
-            if let Err(e) = apply_seccomp() {
+            if let Err(e) = apply_seccomp(true) {
                 eprintln!(
                     "sandbox: no seccomp filter ({e}); the agent can still reach host IPC (the session bus, \
-                     ssh-agent, docker.sock) over Unix sockets"
+                     ssh-agent, docker.sock) over Unix sockets, and the network over UDP"
                 );
             }
             run_child(&cmd)
@@ -339,6 +408,10 @@ fn probe(args: Vec<String>) -> i32 {
             .open(&target)
             .and_then(|mut f| f.write_all(b"probe"))
             .is_ok(),
+        "read" => std::fs::read(&target).is_ok(),
+        "udp" => udp_answered(&target),
+        #[cfg(target_os = "linux")]
+        "fastopen" => fast_open(&target),
         "connect" => TcpStream::connect_timeout(
             &match target.parse() {
                 Ok(a) => a,
@@ -353,12 +426,13 @@ fn probe(args: Vec<String>) -> i32 {
             "" | "stream" => socket_pair(),
             kind => unix_pair(kind),
         },
-        "landlock" => apply_landlock(&[], None).unwrap_or(false),
+        "landlock" => apply_landlock(&[], &[], None).unwrap_or(false),
+        "landlock-net" => apply_landlock(&[], &[], Some(1)).unwrap_or(false),
         // The filter applies and refuses a Unix socket and datagram pairs
         // (`SOCK_RAW` pairs are datagram pairs) afterwards; stream and
         // seqpacket pairs still work.
         "seccomp" => {
-            apply_seccomp().is_ok()
+            apply_seccomp(false).is_ok()
                 && unix_socket_refused()
                 && socket_pair()
                 && unix_pair("seqpacket")
@@ -368,6 +442,44 @@ fn probe(args: Vec<String>) -> i32 {
         _ => return 2,
     };
     if ok { 0 } else { BLOCKED }
+}
+
+/// Whether a UDP message to `target` gets an answer.
+fn udp_answered(target: &str) -> bool {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| {
+            s.set_read_timeout(Some(Duration::from_secs(1)))?;
+            s.send_to(b"probe", target)?;
+            s.recv_from(&mut [0u8; 16])
+        })
+        .is_ok()
+}
+
+/// Whether TCP fast open sends (and so connects) to `target` (`IPv4:PORT`).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn fast_open(target: &str) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Ok(to) = target.parse::<std::net::SocketAddrV4>() else { return false };
+    // SAFETY: plain system call; the result is checked before use.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` is a new descriptor owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: to.port().to_be(),
+        sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(to.ip().octets()) },
+        sin_zero: [0; 8],
+    };
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `addr` and the one-byte buffer are valid for the call.
+    let sent = unsafe {
+        libc::sendto(fd.as_raw_fd(), b"x".as_ptr().cast(), 1, libc::MSG_FASTOPEN, std::ptr::from_ref(&addr).cast(), len)
+    };
+    sent == 1
 }
 
 /// Connects to the Unix socket at `target` (`@name`: abstract, Linux only).

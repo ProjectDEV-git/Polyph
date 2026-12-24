@@ -134,3 +134,74 @@ async fn members_work_on_the_hosts_working_copy() {
     .await
     .unwrap();
 }
+
+/// SEC-19: what git ignores, credential files and tokens never leave the
+/// host, neither at the start nor when they change while hosting, and a
+/// member cannot overwrite them or lift the rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_stay_on_the_host() {
+    let mut h = Harness::new().await.unwrap();
+    h.agents = Some(bins());
+    let (a, b) = (h.add("Ann").await.unwrap(), h.add("Bo").await.unwrap());
+    let room = h.nodes[a].call("room.create", json!({ "name": "hosted" })).await.unwrap();
+    let rid = room["id"].as_str().unwrap().to_string();
+    h.until("connected", || async {
+        h.nodes[a].call("room.get", json!({ "room": rid })).await.unwrap()["connected"] == true
+    })
+    .await
+    .unwrap();
+    h.join(&rid, a, b, a, "member").await.unwrap();
+
+    let token = ["gh", "p_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"].concat();
+    let host = tempfile::tempdir().unwrap();
+    let hp = host.path();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(hp).status().unwrap().success());
+    std::fs::write(hp.join(".gitignore"), "config.local\n").unwrap();
+    std::fs::write(hp.join("config.local"), "PIN=1111").unwrap();
+    std::fs::write(hp.join(".env"), "PIN=1111").unwrap();
+    std::fs::write(hp.join("a.txt"), "v1").unwrap();
+    h.nodes[a].call("mirror.host", json!({ "room": rid, "dir": hp })).await.unwrap();
+    let mirror = tempfile::tempdir().unwrap();
+    let mp = mirror.path().join("hosted");
+    h.until("mirror opened", || async {
+        h.nodes[b].call("mirror.open", json!({ "room": rid, "dir": mp })).await.is_ok()
+    })
+    .await
+    .unwrap();
+    h.until("mirror filled", || async { read(&mp.join("a.txt")).as_deref() == Some("v1") }).await.unwrap();
+
+    // Secrets change while hosting; `a.txt` changes last and marks the end.
+    std::fs::write(hp.join("config.local"), "PIN=2222").unwrap();
+    std::fs::write(hp.join(".env"), "PIN=2222").unwrap();
+    std::fs::write(hp.join("notes.txt"), &token).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    std::fs::write(hp.join("a.txt"), "v2").unwrap();
+    h.until("later change mirrored", || async { read(&mp.join("a.txt")).as_deref() == Some("v2") }).await.unwrap();
+    for f in ["config.local", ".env", "notes.txt"] {
+        assert_eq!(read(&mp.join(f)), None, "{f} reached a member");
+    }
+    let s = h.nodes[a].call("mirror.status", json!({ "room": rid })).await.unwrap();
+    assert_eq!(s["withheld"], json!({ ".env": "private", "notes.txt": "secret" }));
+
+    // Bo writes files of the same names, and a rules file. Nothing of Ann's
+    // changes, and Bo's own `.env` stays with Bo.
+    std::fs::write(mp.join(".env"), "BO=1").unwrap();
+    std::fs::write(mp.join("config.local"), "BO=1").unwrap();
+    std::fs::write(mp.join(".polyphignore"), "!.env\n").unwrap();
+    std::fs::write(mp.join("b.txt"), "from Bo").unwrap();
+    h.until("Bo's file on the host", || async { read(&hp.join("b.txt")).as_deref() == Some("from Bo") }).await.unwrap();
+    h.until("Bo's other files refused", || async { read(&mp.join("config.local")).is_none() }).await.unwrap();
+    assert_eq!(read(&hp.join(".env")).as_deref(), Some("PIN=2222"));
+    assert_eq!(read(&hp.join("config.local")).as_deref(), Some("PIN=2222"));
+    assert_eq!(read(&hp.join(".polyphignore")), None);
+    assert_eq!(read(&mp.join(".env")).as_deref(), Some("BO=1"));
+
+    // A pattern added while hosting applies from then on.
+    std::fs::write(hp.join(".polyphignore"), "a.txt\n").unwrap();
+    h.until("rules mirrored", || async { read(&mp.join(".polyphignore")).is_some() }).await.unwrap();
+    std::fs::write(hp.join("a.txt"), "v3").unwrap();
+    std::fs::write(hp.join("c.txt"), "end").unwrap();
+    h.until("last change mirrored", || async { read(&mp.join("c.txt")).is_some() }).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(read(&mp.join("a.txt")).as_deref(), Some("v2"));
+}

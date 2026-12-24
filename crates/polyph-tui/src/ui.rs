@@ -200,6 +200,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         approvals(f, app, rows[3], &mine);
     }
     input(f, app, rows[4]);
+    if !matches!(app.focus, Focus::Attached(_)) {
+        warning(f, app, rows[2]);
+    }
     if app.help {
         help(f, app, area);
     }
@@ -763,6 +766,27 @@ fn approvals(f: &mut Frame, app: &App, r: Rect, mine: &[&Value]) {
         format!(" ! {} ", tr(l, "tui-approvals", serde_json::json!({ "n": mine.len() }))),
         th.status(Status::Waiting),
     ));
+    f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+/// The oldest warning, over the bottom of the current view until dismissed.
+fn warning(f: &mut Frame, app: &App, area: Rect) {
+    let Some(text) = app.warnings.first() else { return };
+    let th = &app.theme;
+    let mut lines: Vec<Line> = wrap(text, area.width.saturating_sub(2) as usize)
+        .into_iter()
+        .map(|t| Line::styled(format!(" {t}"), th.text()))
+        .collect();
+    lines.truncate(area.height.saturating_sub(2) as usize);
+    lines.push(Line::styled(format!(" {}", app.l.t("tui-warning-dismiss")), th.text2()));
+    let h = (lines.len() as u16 + 1).min(area.height);
+    let r = Rect { y: area.y + area.height - h, height: h, ..area };
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(th.status(Status::Waiting))
+        .style(th.bg())
+        .title(Span::styled(format!(" ! {} ", app.l.t("tui-warning")), th.status(Status::Waiting)));
+    f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
 }
 

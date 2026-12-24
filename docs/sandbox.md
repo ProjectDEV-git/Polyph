@@ -45,7 +45,12 @@ agents doctor` shows the mechanism in use.
 - **Read-only** access to the rest of the filesystem, except hidden paths:
   Polyph's own data directory (it holds the device keys), `~/.ssh`, `~/.aws`,
   `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker`,
-  `~/.netrc`, `~/.git-credentials`.
+  `~/.netrc`, `~/.git-credentials`, the GitHub CLI's and package
+  registries' logins, shell and database histories, browser profiles,
+  password stores, and the login folders of the other built-in agents (never
+  the agent's own). So OpenCode, which can load skills from `~/.claude`, no
+  longer sees them there. The full list is `Policy::default_hidden` in
+  `crates/polyph-sandbox/src/lib.rs`.
 - **No host IPC.** Agents do not reach your session bus, `systemd --user`,
   keyring, gpg or ssh agents, display servers (X11, Wayland), window
   managers or container engines (`docker.sock`, Podman). The variables
@@ -61,14 +66,18 @@ agents doctor` shows the mechanism in use.
   point at it and `NO_PROXY` is empty, so even local services go through it.
   Allowlisted hosts (the agent's model API, package registries, GitHub, plus
   `[sandbox] allow_hosts` in `polyph.toml`) pass; any other host becomes an
-  approval request in the room, routed like every other approval.
+  approval request in the room, routed like every other approval. A host on
+  the list passes on ports 80 and 443; write `host:port` to allow another.
+  IP addresses and `localhost` pass on any port, for local model servers.
+  An allowlist cannot stop everything: an agent can still send what it
+  reads to a host you allow, for example in a gist or a model request.
 
 ## Mechanisms
 
 | Platform | Mechanism | Files | Network |
 |---|---|---|---|
 | Linux (preferred) | bubblewrap: read-only root bind, writable binds for the paths above, tmpfs over hidden paths, `/tmp`, `/run` and `/var/run`, new PID, IPC, UTS, session and network namespaces; the forwarding helper applies the seccomp filter and starts in its own session | enforced | the agent's network namespace has only loopback; a helper inside it listens on `127.0.0.1:3128` and forwards to the proxy's Unix socket |
-| Linux (no bubblewrap) | Landlock and a seccomp filter (Unix sockets, `TIOCSTI`/`TIOCLINUX`), applied by a helper that starts in its own session and then runs the agent | writes limited to the paths above; hidden paths are **not** hidden (Landlock can only allow) | TCP connects allowed only to the proxy's port (kernel 6.7+, Landlock ABI 4) |
+| Linux (no bubblewrap) | Landlock and a seccomp filter (Unix, UDP and raw sockets, `TIOCSTI`/`TIOCLINUX`), applied by a helper that starts in its own session and then runs the agent | writes limited to the paths above; hidden paths cannot be read, though their names can be listed (see below) | TCP connects allowed only to the proxy's port; needs kernel 6.7 (Landlock ABI 4), and agents do not start on older ones |
 | macOS | Seatbelt profile run with `sandbox-exec` | writes only to the worktree, writable paths and the agent's own TMPDIR (not the shared `/private/tmp` or `/private/var/folders`); hidden paths denied for reading | outbound only to the proxy's port on localhost |
 | Windows | low integrity level, applied by a helper that then runs the agent, inside a job object (the agent and its children die with the helper) | writes only to the worktree, writable paths and the agent's own TMPDIR (labelled low integrity); hidden paths are **not** hidden | proxy variables only; a program that ignores them is not stopped |
 | Any (opt-in) | rootless Podman or Docker, `[sandbox] mode = "container"` with an image | only the worktree is mounted | `--network none` plus the proxy helper |
@@ -84,6 +93,20 @@ the user profile need those folders in their `writable` list. Claims,
 approvals, the filesystem watcher and review apply as everywhere. Container
 mode is the strong option on Windows; AppContainer support is listed in
 `STUBS.md`.
+
+### Hidden paths under Landlock
+
+Landlock can only allow, so the helper grants reading everything *beside*
+the hidden paths, folder by folder, instead of the whole disk. Two effects:
+
+- A folder that holds a hidden path, such as your home folder, is opened
+  entry by entry when the agent starts. A file created directly in it
+  later, or replaced there (many editors save that way), cannot be read by
+  an agent that is already running. Folders beside it are not affected.
+- The names of hidden files can still be listed; their contents cannot be
+  read.
+
+bubblewrap has neither limit, and works on older kernels.
 
 ### Host IPC
 
@@ -128,9 +151,11 @@ each mechanism handles IPC separately (SEC-14):
   ended. Install bubblewrap to avoid all of this. Without seccomp (an
   architecture other than x86_64, aarch64 or riscv64) agents still start,
   the helper says so on stderr, `polyph agents doctor` and `polyph sandbox
-  test` say what is left open, and Unix sockets stay reachable. Still
-  allowed everywhere in this mode: UDP and other non-TCP traffic (see
-  `STUBS.md`), and reading hidden paths.
+  test` say what is left open, and Unix sockets, UDP and raw sockets stay
+  reachable. With it, the filter also refuses UDP, raw and every other kind
+  of internet socket but plain TCP, which Landlock limits to the proxy, so
+  a program that looks up DNS names itself fails; names resolve through the
+  proxy.
 - **Seatbelt**: the profile starts from `(deny default)`. Allowed: running
   programs (not `/usr/bin/open`, `osascript` or `osacompile`), reading
   everything but hidden paths, the write and hard-link rules above,

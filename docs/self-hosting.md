@@ -165,6 +165,9 @@ room with `polyph discover` (mDNS, `_polyph._tcp`).
 
 - The port is chosen fresh each time the room is hosted; allow incoming
   connections to `polyph` in the host's firewall rather than one port.
+- The LAN relay takes any free port. To open one in a firewall, choose it:
+  `polyph host --lan --lan-port 47900`, or for every LAN room `polyph config
+  set lan_port 47900`.
 - The room lives as long as the hosting daemon runs. `polyph host --lan
   --bridge` also copies traffic to the internet relay, so members who joined
   earlier can keep working from elsewhere (see `STUBS.md` for its limits).

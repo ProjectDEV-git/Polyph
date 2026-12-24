@@ -5,6 +5,7 @@ update-not-archive = この polyph（{ $path }）はインストールスクリ�
 update-no-release = github.com/{ $repo } にリリースが見つかりません。
 update-no-build = このリリースにはこのシステム（{ $target }）向けのビルドがありません。
 update-unreachable = 更新を確認できませんでした: { $error }
+update-insecure = 警告: { $base } は暗号化されていないため、ネットワーク上でファイルとチェックサムの両方が書き換えられるおそれがあります。https:// のアドレスを使ってください。
 update-available = polyph { $version } が利用できます（現在は { $current }）。`polyph update` でインストールします。
 update-current = polyph { $version } が最新リリースです。
 update-downloading = { $file } をダウンロード中

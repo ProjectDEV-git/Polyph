@@ -11,7 +11,7 @@
 //!   `.polyph/skills/`, or personal in the Polyph home.
 //! - [`templates`]: starter `polyph.toml` and skills for a repository.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub mod manifest;
 pub mod skills;
@@ -106,6 +106,71 @@ pub fn read_under(root: &Path, rel: &Path, max: u64) -> std::io::Result<Vec<u8>>
     Ok(buf)
 }
 
+/// The path of `rel` under `root`, its folder checked to hold no links
+/// (`create`: made where missing).
+fn plain_path(root: &Path, rel: &Path, create: bool) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let refuse = |why: String| Error::new(ErrorKind::InvalidInput, why);
+    let mut path = root.to_path_buf();
+    let mut parts = rel.components().peekable();
+    if parts.peek().is_none() {
+        return Err(refuse("empty path".into()));
+    }
+    while let Some(c) = parts.next() {
+        let Component::Normal(c) = c else { return Err(refuse(format!("{} leaves the worktree", rel.display()))) };
+        path.push(c);
+        if parts.peek().is_none() {
+            break;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(refuse(format!("{} is not a plain folder", path.display()))),
+            Err(e) if e.kind() == ErrorKind::NotFound && create => std::fs::create_dir(&path)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(path)
+}
+
+/// Writes `data` to `rel` under `root`, making folders as needed, without
+/// following links: a path through a linked folder, a link or a hard link in
+/// the file's place, and anything but a regular file are errors.
+pub fn write_under(root: &Path, rel: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let path = plain_path(root, rel, true)?;
+    let refuse = |why: &str| Error::new(ErrorKind::InvalidInput, format!("{} {why}", path.display()));
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if !m.is_file() => return Err(refuse("is not a file")),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut open = std::fs::OpenOptions::new();
+    // Emptied only once it is known to be a plain file.
+    open.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = open.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata()?;
+        if !m.is_file() || m.nlink() > 1 {
+            return Err(refuse("is not a plain file"));
+        }
+    }
+    f.set_len(0)?;
+    f.write_all(data)
+}
+
+/// Deletes the file (or link) `rel` under `root`, not through a linked folder.
+pub fn remove_under(root: &Path, rel: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(plain_path(root, rel, false)?)
+}
+
 /// [`read_under`] as UTF-8 text, at most [`MAX_WORKTREE_READ`] bytes.
 pub fn read_text_under(root: &Path, rel: &Path) -> std::io::Result<String> {
     String::from_utf8(read_under(root, rel, MAX_WORKTREE_READ)?)
@@ -116,6 +181,35 @@ pub fn read_text_under(root: &Path, rel: &Path) -> std::io::Result<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn worktree_writes_stay_inside() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, outside) = (d.path().join("wt"), d.path().join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_under(&root, Path::new("a/b/c.txt"), b"longer").unwrap();
+        write_under(&root, Path::new("a/b/c.txt"), b"one").unwrap();
+        assert_eq!(std::fs::read(root.join("a/b/c.txt")).unwrap(), b"one");
+        assert!(write_under(&root, Path::new("../out/x"), b"x").is_err());
+        assert!(write_under(&root, Path::new("a/b"), b"x").is_err(), "a folder");
+        remove_under(&root, Path::new("a/b/c.txt")).unwrap();
+        assert!(!root.join("a/b/c.txt").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::write(outside.join("mine"), "mine").unwrap();
+            symlink(&outside, root.join("dir")).unwrap();
+            symlink(outside.join("mine"), root.join("file")).unwrap();
+            std::fs::hard_link(outside.join("mine"), root.join("hard")).unwrap();
+            for p in ["dir/new", "dir/mine", "file", "hard"] {
+                assert!(write_under(&root, Path::new(p), b"theirs").is_err(), "{p}");
+            }
+            assert!(remove_under(&root, Path::new("dir/mine")).is_err());
+            assert_eq!(std::fs::read(outside.join("mine")).unwrap(), b"mine");
+            assert!(!outside.join("new").exists());
+        }
+    }
 
     #[test]
     fn worktree_reads_refuse_links_and_big_files() {

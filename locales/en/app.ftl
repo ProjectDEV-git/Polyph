@@ -8,6 +8,7 @@ app-view-merges = Merges
 app-view-terminals = Terminals
 app-view-whiteboards = Whiteboards
 app-view-settings = Settings
+app-dismiss = Dismiss
 app-switch-room = Switch room
 app-host-or-join = Host or join a room
 app-people = People
